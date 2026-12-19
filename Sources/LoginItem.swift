@@ -47,7 +47,7 @@ extension SMAppService: LoginItemService {}
             if value { try service.register() }
             else { try service.unregister() }
             refresh()
-            if !needsApproval && enabled != value {
+            if value != (enabled || needsApproval) {
                 message = "macOS не подтвердила изменение автозапуска."
             }
         } catch {
@@ -82,11 +82,15 @@ struct LoginToggle: View {
                     .accessibilityLabel("Запускать при входе в macOS")
             }.help("Запускать OLEDTrim в строке меню без открытия окна")
             if login.needsApproval || !login.message.isEmpty {
-                Text(login.needsApproval ? "Для запуска нужно разрешение macOS." : login.message)
+                Text(login.message.isEmpty ? "Для запуска нужно разрешение macOS." : login.message)
                     .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                     .lineLimit(3)
-                Button("Открыть объекты входа") { login.manage() }
-                    .font(.caption).buttonStyle(.borderless)
+                VStack(alignment: .leading, spacing: 5) {
+                    Button("Открыть объекты входа") { login.manage() }
+                    if login.needsApproval {
+                        Button("Отменить регистрацию") { login.setEnabled(false) }
+                    }
+                }.font(.caption).buttonStyle(.borderless)
             }
         }.onAppear { login.refresh() }
     }

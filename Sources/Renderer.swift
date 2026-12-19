@@ -15,7 +15,10 @@ struct Options {
     var split: Float = 0
 }
 
-final class Renderer {
+// The capture and preview queues share immutable Metal resources and a
+// thread-safe command queue. Each draw creates its own buffers and encoder.
+// Only the capture path uses the Core Video texture cache.
+final class Renderer: @unchecked Sendable {
     let device: MTLDevice
     let queue: MTLCommandQueue
     let pipeline: MTLRenderPipelineState

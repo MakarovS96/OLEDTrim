@@ -26,6 +26,42 @@ import Metal
     let red = stripe.enumerated().map { $0.offset % 4 < 2 ? UInt8(0) : $0.element }
     let protected = try gpu.sample(red,w,h,Options(offset: 0.16))
     try expect(protected == red, "saturated edge must stay intact")
+    // Computing chroma after interpolation used to paint adjacent black rows
+    // red even when the source edge was entirely saturated.
+    let cases: [(UInt8, Float)] = [(32, 0.35), (64, 0.14), (128, 0.14), (255, 0.04)]
+    for (level, offset) in cases {
+        for channel in 0..<3 {
+            var color = stripe
+            for i in stride(from: 0, to: stripe.count, by: 4) where stripe[i] != 0 {
+                for j in 0..<3 { color[i+j] = j == channel ? level : 0 }
+            }
+            for shift in [offset, -offset] {
+                let options = Options(offset: shift, pixels: 2, overlay: 1)
+                let overlay = try gpu.sample(color, w, h, options)
+                try expect(overlay.allSatisfy { $0 == 0 }, "Color leaked into mask at \(level), channel \(channel), shift \(shift)")
+                let neutral = try gpu.sample(stripe, w, h, options)
+                try expect(neutral[top+3] == 255 && neutral[bottom+3] == 255, "Lost neutral edge at \(shift)")
+            }
+        }
+    }
+    print("PASS: saturated RGB edges and neutral controls, both directions at 2x")
+
+    var retry = PresentationRetry()
+    retry.invalidate()
+    try expect(retry.presented(retry.revision, didShow: true) == .ready, "First presentation did not signal ready")
+    retry.invalidate()
+    let old = retry.revision
+    try expect(retry.presented(old, didShow: false) == .retry, "Did not retry after initial success")
+    try expect(retry.shouldRetry(old), "Missing retry for a dropped frame")
+    retry.invalidate() // A newer frame or slider change arrived before the timer fired.
+    let latest = retry.revision
+    try expect(retry.presented(old, didShow: false) == .ignore, "Obsolete drop requested redraw")
+    try expect(!retry.shouldRetry(old), "Replayed a superseded frame")
+    try expect(retry.presented(latest, didShow: false) == .retry, "Dropped final frame ignored")
+    try expect(retry.shouldRetry(latest) && retry.shouldRetry(latest), "New frame did not get its retry budget")
+    try expect(!retry.shouldRetry(latest), "Unbounded retry on idle desktop")
+    try expect(retry.presented(latest, didShow: true) == .ignore, "Duplicate ready callback")
+    print("PASS: obsolete redraw suppressed, latest frame limited to two retries")
     let image = TestStrip()
     let test = try gpu.sample(image.original, TestStrip.w, TestStrip.h, Options(offset: 0.14))
     let count = zip(test, image.original).filter { abs(Int($0.0)-Int($0.1)) > 3 }.count

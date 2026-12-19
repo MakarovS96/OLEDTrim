@@ -41,7 +41,7 @@ struct Controls: View {
                 }
                 Spacer()
                 VStack(alignment: .trailing, spacing: 4) {
-                    Text(session.target == nil ? "TYPEC не найден" : "TYPEC  ·  APT0322").bold()
+                    Text(session.target == nil ? "TYPEC недоступен" : "TYPEC  ·  APT0322").bold()
                     if let t = session.target {
                         Text("2048 × 1280\(t.scale == 2 ? " HiDPI" : "")  ·  \(t.refresh) Гц")
                             .monospacedDigit().foregroundStyle(muted)
@@ -81,9 +81,9 @@ struct Controls: View {
                 }
                 LoginToggle(login: login)
             }.padding(16).background(panel, in: RoundedRectangle(cornerRadius: 14))
-            if !session.notice.isEmpty {
+            if !session.message.isEmpty {
                 HStack {
-                    Text(session.notice).font(.system(size: 12)).foregroundStyle(.orange)
+                    Text(session.message).font(.system(size: 12)).foregroundStyle(.orange)
                         .lineLimit(3).fixedSize(horizontal: false, vertical: true)
                     if session.permissionMissing {
                         Spacer()
@@ -96,9 +96,11 @@ struct Controls: View {
             HStack(spacing: 15) {
                 VStack(alignment: .leading, spacing: 5) {
                     Text(session.running ? "Коррекция TYPEC включена" :
+                         session.paused ? "Коррекция приостановлена" :
                          session.busy ? "Ожидание первого кадра…" : "Сейчас только образец")
                         .fontWeight(.semibold).foregroundStyle(session.running ? mint : .white)
-                    Text(session.engaged ? "Для остановки открой OLEDTrim в строке меню." :
+                    Text(session.paused ? "Нажми «Отключить», чтобы отменить возобновление." :
+                         session.engaged ? "Для остановки открой OLEDTrim в строке меню." :
                          "Для всего TYPEC нужен доступ к записи экрана.")
                     Text("Кадры обрабатываются на Mac без записи на диск.")
                 }.font(.system(size: 12)).foregroundStyle(muted)
@@ -106,12 +108,12 @@ struct Controls: View {
                 Button {
                     session.toggle()
                 } label: {
-                    Text(session.engaged ? "Остановить" : "Включить на TYPEC")
+                    Text(session.paused ? "Отключить" : session.engaged ? "Остановить" : "Включить на TYPEC")
                         .font(.system(size: 14, weight: .semibold)).foregroundStyle(.black)
                         .frame(width: 187, height: 42)
-                        .background(session.engaged ? pink : mint, in: Capsule())
-                }.buttonStyle(.plain).disabled(session.target == nil && !session.engaged)
-                    .opacity(session.target == nil && !session.engaged ? 0.45 : 1)
+                        .background(session.isOn ? pink : mint, in: Capsule())
+                }.buttonStyle(.plain).disabled(!session.canToggle)
+                    .opacity(session.canToggle ? 1 : 0.45)
             }
         }.frame(width: 620).padding(.horizontal, 24).padding(.top, 20).padding(.bottom, 24)
           .background(Color(white: 0.087)).tint(mint).preferredColorScheme(.dark)
@@ -137,6 +139,7 @@ struct StatusControls: View {
     let quit: () -> Void
 
     private var state: String {
+        if session.paused { return "Коррекция приостановлена" }
         if session.target == nil { return "TYPEC недоступен" }
         if session.busy { return "Запуск…" }
         return session.running ? "Коррекция включена" : "Коррекция выключена"
@@ -173,17 +176,18 @@ struct StatusControls: View {
                  .accessibilityLabel("Открыть окно калибровки")
             }
             HStack {
-                Circle().fill(session.engaged ? mint : muted).frame(width: 8, height: 8)
+                Circle().fill(session.paused ? Color.orange : session.engaged ? mint : muted).frame(width: 8, height: 8)
                 Text(state).font(.system(size: 14, weight: .semibold))
                 Spacer()
-                Toggle("Коррекция TYPEC", isOn: Binding(get: { session.engaged }, set: { value in
-                    if value != session.engaged { session.toggle() }
+                Toggle("Коррекция TYPEC", isOn: Binding(get: { session.isOn }, set: { value in
+                    if value != session.isOn { session.toggle() }
                 })).labelsHidden().toggleStyle(.switch)
-                    .disabled(session.target == nil && !session.engaged)
+                    .disabled(!session.canToggle)
+                    .help(session.paused ? "Отменить возобновление коррекции" : "Коррекция TYPEC")
             }.padding(.horizontal, 16).frame(height: 52).trimGlass(tinted: session.engaged)
-            if !session.notice.isEmpty {
+            if !session.message.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(session.notice).font(.caption).foregroundStyle(.orange)
+                    Text(session.message).font(.caption).foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true).lineLimit(3)
                     if session.permissionMissing {
                         Button("Открыть настройки") {

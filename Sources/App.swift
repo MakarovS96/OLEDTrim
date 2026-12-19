@@ -140,11 +140,12 @@ import SwiftUI
     }
 
     func syncStatus() {
-        switchItem.title = session.engaged ? "Остановить коррекцию" : "Включить на TYPEC"
-        switchItem.isEnabled = session.engaged || session.target != nil
-        let symbol = session.busy ? "ellipsis.circle" :
+        switchItem.title = session.paused ? "Отменить возобновление коррекции" :
+            (session.engaged ? "Остановить коррекцию" : "Включить на TYPEC")
+        switchItem.isEnabled = session.canToggle
+        let symbol = session.paused ? "pause.circle" : session.busy ? "ellipsis.circle" :
             (session.running ? (session.split ? "circle.righthalf.filled" : "circle.inset.filled") : "circle.dotted")
-        let detail = session.busy ? "Запуск…" :
+        let detail = session.paused ? "Коррекция приостановлена" : session.busy ? "Запуск…" :
             (session.running ? (session.split ? "Правая половина TYPEC" : "Весь TYPEC") : "Выкл.")
         status.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "OLEDTrim")
         status.button?.toolTip = "OLEDTrim · " + detail

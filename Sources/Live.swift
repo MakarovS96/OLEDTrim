@@ -75,6 +75,56 @@ final class Glass: NSPanel {
     }
 }
 
+// A new source frame or a slider adjustment supersedes any delayed redraws.
+// Retrying an existing revision never replenishes its budget.
+struct PresentationRetry {
+    enum Action { case ready, retry, ignore }
+    private(set) var revision: UInt64 = 0
+    private var retries = 0
+    private var notified = false
+
+    mutating func invalidate() {
+        revision &+= 1
+        retries = 0
+    }
+
+    mutating func presented(_ frame: UInt64, didShow: Bool) -> Action {
+        if !didShow { return frame == revision && retries < 2 ? .retry : .ignore }
+        if notified { return .ignore }
+        notified = true
+        return .ready
+    }
+
+    mutating func shouldRetry(_ dropped: UInt64) -> Bool {
+        guard dropped == revision, retries < 2 else { return false }
+        retries += 1
+        return true
+    }
+}
+
+// A terminal frame alone cannot tell us whether the user clicked Stop Sharing.
+struct UnconfirmedStop: LocalizedError {
+    var errorDescription: String? {
+        "Причина остановки захвата неизвестна. Чтобы продолжить, включи коррекцию вручную."
+    }
+}
+
+enum StopDisposition {
+    case allowResume, userStopped, unconfirmed
+
+    init(_ error: Error) {
+        let reason = error as NSError
+        if error is UnconfirmedStop {
+            self = .unconfirmed
+        } else if reason.domain == SCStreamError.errorDomain,
+                  reason.code == SCStreamError.Code.userStopped.rawValue {
+            self = .userStopped
+        } else {
+            self = .allowResume
+        }
+    }
+}
+
 // The stream calls into a serial queue. Hold one source for changing the slider
 // on a static desktop. Keep at most two frames in flight on the GPU.
 final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
@@ -88,12 +138,17 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
     private var last: CVPixelBuffer?
     private var options: Options
     private var stopped = false
-    private var notified = false
     private var pending = false
-    private let event: (String?) -> Void
+    private var presentation = PresentationRetry()
+    private let event: (Error?) -> Void
+    // The delegate, frame queue and main actor can observe termination in
+    // different orders. Never wait on the frame queue during main-thread teardown.
+    private let stopLock = NSLock()
+    private var disposition: StopDisposition = .allowResume
+    private var finished = false
 
     init(_ renderer: Renderer, _ surface: CAMetalLayer, _ target: Target, _ options: Options,
-         event: @escaping (String?) -> Void) {
+         event: @escaping (Error?) -> Void) {
         self.renderer = renderer
         self.surface = surface
         self.target = target
@@ -102,15 +157,60 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func update(_ value: Options) {
-        work.async { self.options = value; self.paint() }
+        work.async {
+            self.options = value
+            self.presentation.invalidate()
+            self.paint()
+        }
     }
 
-    func end() {
-        work.async { self.stopped = true; self.last = nil }
+    @discardableResult
+    func end() -> StopDisposition {
+        let result = stopLock.withLock {
+            finished = true
+            return disposition
+        }
+        work.async {
+            self.stopped = true
+            self.last = nil
+        }
+        return result
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
-        event(error.localizedDescription)
+        stoppedWithError(error)
+    }
+
+    // A terminal frame can arrive before the delegate supplies the reason,
+    // including userStopped. Don't leave the old overlay up indefinitely if
+    // ScreenCaptureKit never sends the delegate callback.
+    func stoppedFrame() {
+        dispatchPrecondition(condition: .onQueue(work))
+        guard !stopped else { return }
+        stopLock.withLock {
+            if !finished { disposition = .unconfirmed }
+        }
+        stopped = true
+        last = nil
+        work.asyncAfter(deadline: .now() + .milliseconds(500)) { [weak self] in
+            self?.stoppedWithError(UnconfirmedStop())
+        }
+    }
+
+    func stoppedWithError(_ error: Error) {
+        let reason = StopDisposition(error)
+        let report = stopLock.withLock {
+            guard !finished else { return false }
+            disposition = reason
+            finished = true
+            return true
+        }
+        guard report else { return }
+        work.async { [weak self] in
+            self?.stopped = true
+            self?.last = nil
+        }
+        event(error)
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
@@ -120,9 +220,10 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
               let code = entries.first?[.status] as? Int,
               let status = SCFrameStatus(rawValue: code) else { return }
         if status == .idle || (status == .started && sample.imageBuffer == nil) { return }
+        if status == .stopped { stoppedFrame(); return }
         guard status == .complete || status == .started, let frame = sample.imageBuffer else {
             stopped = true
-            event("Захват приостановлен системой.")
+            event(Failure("Захват приостановлен системой."))
             return
         }
         receive(frame)
@@ -132,8 +233,9 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
         dispatchPrecondition(condition: .onQueue(work))
         guard !stopped else { return }
         guard CVPixelBufferGetWidth(frame) == target.width, CVPixelBufferGetHeight(frame) == target.height
-        else { event("Размер экрана изменился."); return }
+        else { event(Failure("Размер экрана изменился.")); return }
         last = frame
+        presentation.invalidate()
         paint(submit: submit)
     }
 
@@ -151,25 +253,23 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
                 self?.work.async { [weak self] in
                     guard let self, !self.stopped else { return }
                     self.inFlight -= 1
-                    if let error = result.error { self.event(error.localizedDescription); return }
+                    if let error = result.error { self.event(error); return }
                     if self.pending { self.paint() }
                 }
             }
-            // WindowServer may skip the initial presentation even after a
-            // successful GPU submission. Retry the freshest frame if idle.
-            if !notified {
-                drawable.addPresentedHandler { [weak self] shown in
-                    let didShow = shown.presentedTime > 0
-                    self?.work.async { [weak self] in
-                        guard let self, !self.stopped, !self.notified else { return }
-                        if didShow {
-                            self.notified = true
-                            self.event(nil)
-                        } else {
-                            self.work.asyncAfter(deadline: .now() + .milliseconds(40)) { [weak self] in
-                                guard let self, !self.notified else { return }
-                                self.paint()
-                            }
+            // A skipped presentation can be the last update on a static screen.
+            let revision = presentation.revision
+            drawable.addPresentedHandler { [weak self] shown in
+                let didShow = shown.presentedTime > 0
+                self?.work.async { [weak self] in
+                    guard let self, !self.stopped else { return }
+                    switch self.presentation.presented(revision, didShow: didShow) {
+                    case .ready: self.event(nil)
+                    case .ignore: break
+                    case .retry:
+                        self.work.asyncAfter(deadline: .now() + .milliseconds(40)) { [weak self] in
+                            guard let self, !self.stopped, self.presentation.shouldRetry(revision) else { return }
+                            self.paint()
                         }
                     }
                 }
@@ -179,7 +279,7 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
             submit(cmd)
         } catch {
             stopped = true
-            event(error.localizedDescription)
+            event(error)
         }
     }
 }
@@ -205,7 +305,7 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
         feed?.update(value)
     }
 
-    func start(_ callback: @escaping @MainActor (String?) -> Void) async throws {
+    func start(_ callback: @escaping @MainActor (Error?) -> Void) async throws {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
         guard !ended else { return }
         guard Target.locate()?.0 == target,
@@ -241,7 +341,7 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
             DispatchQueue.main.async {
                 guard let self, !self.ended else { return }
                 if let error { callback(error); return }
-                guard Target.locate()?.0 == self.target else { callback("TYPEC отключён."); return }
+                guard Target.locate()?.0 == self.target else { callback(Failure("TYPEC отключён.")); return }
                 self.ready = true
                 callback(nil)
             }
@@ -254,14 +354,15 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
         if ended { try? await stream.stopCapture() }
     }
 
-    func stop() {
+    func stop() -> StopDisposition {
         ended = true
-        feed?.end()
+        let disposition = feed?.end() ?? .allowResume
         glass?.orderOut(nil)
         glass?.close()
         glass = nil
         if let stream { stream.stopCapture(completionHandler: { _ in }) }
         stream = nil
         feed = nil
+        return disposition
     }
 }

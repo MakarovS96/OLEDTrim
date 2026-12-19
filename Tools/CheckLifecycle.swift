@@ -1,5 +1,6 @@
 // Build with Tools/check-lifecycle.sh. No desktop capture or real app preferences.
 import AppKit
+import ScreenCaptureKit
 
 @MainActor private final class StubJob: CaptureJob {
     let target: Target
@@ -7,20 +8,33 @@ import AppKit
     var options: Options
     var stops = 0
     var failAtStart = false
-    var report: (@MainActor (String?) -> Void)?
+    private var feed: Feed?
+    var report: (@MainActor (Error?) -> Void)?
 
     init(_ target: Target, _ options: Options) {
         self.target = target
         self.options = options
     }
 
-    func start(_ callback: @escaping @MainActor (String?) -> Void) async throws {
+    func start(_ callback: @escaping @MainActor (Error?) -> Void) async throws {
         if failAtStart { throw Failure("start failed") }
         report = callback
     }
     func deliver() { ready = true; report?(nil) }
     func update(_ value: Options) { options = value }
-    func stop() { stops += 1 } // Keep callback to exercise late deliveries.
+    // Real frame queue and stop handling, without creating an SCStream.
+    func attachFeed(_ gpu: Renderer) -> Feed {
+        let sink = Feed(gpu, CAMetalLayer(), target, options) { [weak self] error in
+            DispatchQueue.main.async { [weak self] in self?.report?(error) }
+        }
+        feed = sink
+        return sink
+    }
+    func stop() -> StopDisposition {
+        stops += 1 // Keep callback to exercise late deliveries.
+        defer { feed = nil }
+        return feed?.end() ?? .allowResume
+    }
 }
 
 @MainActor private final class Fixture {
@@ -179,7 +193,7 @@ private func check(_ ok: Bool, _ reason: String, line: Int = #line) throws {
                 f.failAtStart = false
                 session.toggle()
                 try await eventually("Missing callback") { f.jobs.last?.report != nil }
-                f.jobs.last?.report?("first frame failed")
+                f.jobs.last?.report?(Failure("first frame failed"))
                 try check(!f.enabled && !session.engaged && session.notice == "first frame failed", "Unexpected recovery")
                 session.restore()
                 try check(f.jobs.count == 2, "Failed startup must not restart itself")
@@ -200,7 +214,8 @@ private func check(_ ok: Bool, _ reason: String, line: Int = #line) throws {
                 session.restore()
                 session.restore()
                 _ = try await f.started(session)
-                old.report?("stale callback")
+                old.report?(Failure("stale callback"))
+                old.report?(NSError(domain: SCStreamErrorDomain, code: SCStreamError.Code.userStopped.rawValue))
                 try check(f.jobs.count == 2 && session.running && session.notice.isEmpty, "Stale event interrupted new job")
                 session.toggle()
                 session.suspend()
@@ -215,6 +230,147 @@ private func check(_ ok: Bool, _ reason: String, line: Int = #line) throws {
                 session.toggle()
                 f.jobs.first?.deliver()
                 try check(!f.enabled && !session.engaged && f.jobs.first?.stops == 1, "Late frame resurrected stream")
+            }
+
+            try await test("Control Center stop remains off after wake and relaunch") { f in
+                let session = f.launch()
+                session.toggle()
+                let job = try await f.started(session)
+                let feed = job.attachFeed(gpu)
+                feed.work.sync {
+                    feed.stoppedFrame()
+                    feed.stoppedWithError(NSError(domain: SCStreamErrorDomain, code: SCStreamError.Code.userStopped.rawValue))
+                }
+                try await eventually("No stop notification from Feed") { !session.engaged }
+                job.deliver()
+                try check(!f.enabled && !session.isOn && job.stops == 1, "User stop did not turn off capture")
+                try check(session.notice.isEmpty, "Lost the user cancellation reason")
+                session.suspend()
+                session.restore()
+                let relaunched = f.launch()
+                try check(!relaunched.isOn && f.jobs.count == 1 && f.prompts == [true], "Capture resumed after user stop")
+            }
+
+            try await test("terminal frame without a delegate callback eventually closes the overlay") { f in
+                let session = f.launch()
+                session.toggle()
+                let job = try await f.started(session)
+                let feed = job.attachFeed(gpu)
+                feed.work.sync { feed.stoppedFrame() }
+                try await eventually("Terminal frame left session active", timeout: 2) { job.stops == 1 }
+                try check(!session.engaged && !session.notice.isEmpty, "Missing fallback notification")
+                session.restore()
+                try check(!f.enabled && !session.isOn && f.jobs.count == 1, "Unknown stop reason resumed capture")
+            }
+
+            try await test("unrelated runtime error with the same numeric code preserves intent") { f in
+                let session = f.launch()
+                session.toggle()
+                let job = try await f.started(session)
+                let feed = job.attachFeed(gpu)
+                feed.work.sync {
+                    feed.stoppedFrame()
+                    feed.stoppedWithError(NSError(domain: "local.oledtrim.test", code: SCStreamError.Code.userStopped.rawValue))
+                }
+                try await eventually("No system failure notification from Feed") { !session.engaged }
+                try check(f.enabled && session.paused && !session.engaged, "Runtime failure treated as user stop")
+                session.restore()
+                _ = try await f.started(session)
+                try check(f.prompts == [true, false] && job.stops == 1, "Runtime recovery failed")
+                session.toggle()
+            }
+
+            try await test("terminal frame immediately before sleep or mode change") { f in
+                for sleep in [false, true] {
+                    for explicitStop in [false, true] {
+                        let session = f.launch()
+                        session.toggle()
+                        let job = try await f.started(session)
+                        let count = f.jobs.count
+                        let feed = job.attachFeed(gpu)
+                        feed.work.sync {
+                            feed.stoppedFrame()
+                            if explicitStop {
+                                feed.stoppedWithError(NSError(domain: SCStreamErrorDomain,
+                                                            code: SCStreamError.Code.userStopped.rawValue))
+                            }
+                        }
+                        // Interrupt before either the main-thread callback or the fallback timer.
+                        if sleep {
+                            session.suspend()
+                            session.restore()
+                        } else {
+                            f.display = nil
+                            session.checkDisplay()
+                            f.display = Fixture.screen
+                            session.checkDisplay()
+                        }
+                        try check(!session.isOn && !f.enabled && f.jobs.count == count, "Stop lost during transition")
+                    }
+                }
+            }
+
+            try await test("turn off while paused, including if the monitor returns just before the click") { f in
+                for restoredBeforeClick in [false, true] {
+                    let session = f.launch()
+                    session.toggle()
+                    let original = try await f.started(session)
+                    f.display = nil
+                    session.checkDisplay()
+                    try check(session.paused && session.isOn && session.canToggle, "Paused filter cannot be stopped")
+                    if restoredBeforeClick { f.display = Fixture.screen }
+                    let count = f.jobs.count
+                    session.toggle()
+                    try check(!session.isOn && !f.enabled && original.stops == 1, "Explicit OFF lost during pause")
+                    f.display = Fixture.screen
+                    session.checkDisplay()
+                    let relaunched = f.launch()
+                    try check(!relaunched.isOn && f.jobs.count == count, "Mode change or relaunch ignored OFF")
+                }
+            }
+
+            try await test("legacy signed offsets migrate and direction survives zero") { f in
+                for reverse in [false, true] {
+                    f.prefs.removeObject(forKey: "reverse")
+                    f.prefs.set(reverse ? -0.18 : 0.18, forKey: "offset")
+                    var session = f.launch()
+                    try check(session.reverse == reverse && session.strength == 0.18, "Legacy direction not restored")
+                    session.strength = 0
+                    session = f.launch()
+                    try check(session.reverse == reverse && session.strength == 0, "Direction lost at zero")
+                    session.reverse.toggle()
+                    session = f.launch()
+                    try check(session.reverse != reverse && session.strength == 0, "Direction change at zero lost")
+                }
+            }
+
+            try await test("busy preview coalesces changes and ignores stale errors") { f in
+                let entered = DispatchSemaphore(value: 0)
+                let resume = DispatchSemaphore(value: 0)
+                let intermediate = DispatchSemaphore(value: 0)
+                let session = Session(gpu, preferences: f.prefs, locate: { nil }, connected: { true },
+                                      permission: { _ in false }, previewSample: { _, bytes, options in
+                    if options.offset == 0.14 {
+                        entered.signal()
+                        guard resume.wait(timeout: .now() + 2) == .success else {
+                            throw Failure("Main actor blocked by preview")
+                        }
+                        throw Failure("Stale error")
+                    }
+                    if options.offset != -0.25 { intermediate.signal() }
+                    return bytes
+                })
+                defer { resume.signal() }
+                try await eventually("Preview never started") { entered.wait(timeout: .now()) == .success }
+                try check(session.previewBusy && session.previewError.isEmpty, "Synchronous preview blocked the UI")
+                for i in 1...25 { session.strength = Double(i) / 100 }
+                session.reverse = true
+                try check(f.prefs.double(forKey: "offset") == -0.25, "Preview blocked preference updates")
+                resume.signal()
+                try await eventually("Preview never finished") { !session.previewBusy }
+                func renderedIntermediate() -> Bool { intermediate.wait(timeout: .now()) == .success }
+                try check(!renderedIntermediate(), "Rendered intermediate settings")
+                try check(session.preview !== session.original && session.previewError.isEmpty, "Stale preview won")
             }
 
             try await test("first-frame timeout") { f in
