@@ -68,6 +68,8 @@ import SwiftUI
         }
         session.statusChanged = { [weak self] in self?.syncStatus() }
         syncStatus()
+        DistributedNotificationCenter.default().addObserver(
+            self, selector: #selector(reopenRequested(_:)), name: SingleInstance.reopen, object: nil)
         let nc = NotificationCenter.default
         nc.addObserver(self, selector: #selector(screenChanged), name: NSApplication.didChangeScreenParametersNotification, object: nil)
         let workspace = NSWorkspace.shared.notificationCenter
@@ -158,12 +160,17 @@ import SwiftUI
             self.session.restore()
         }
     }
+    @objc private func reopenRequested(_ notification: Notification) {
+        if !quitting { show() }
+    }
+
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         show()
         return true
     }
     func applicationWillTerminate(_ notification: Notification) {
         quitting = true
+        DistributedNotificationCenter.default().removeObserver(self, name: SingleInstance.reopen, object: nil)
         watch?.invalidate()
         resumeTask?.cancel()
         session?.suspend()
@@ -172,18 +179,29 @@ import SwiftUI
 
 @main struct OLEDTrim {
     @MainActor static func main() {
-        let app = NSApplication.shared
         if CommandLine.arguments.contains("--self-test") {
+            _ = NSApplication.shared
             do { try runTests(); return }
             catch { print("FAIL:", error.localizedDescription); exit(1) }
         }
         if CommandLine.arguments.contains("--panel-test") {
+            _ = NSApplication.shared
             do { try testPanel(); return }
             catch { print("FAIL:", error.localizedDescription); exit(1) }
         }
+        let instance: SingleInstance
+        do {
+            guard let owner = try SingleInstance.acquire() else { return }
+            instance = owner
+        } catch {
+            _ = NSApplication.shared
+            NSAlert(error: error).runModal()
+            exit(1)
+        }
+        let app = NSApplication.shared
         let delegate = AppDelegate()
         app.setActivationPolicy(.regular)
         app.delegate = delegate
-        withExtendedLifetime(delegate) { app.run() }
+        withExtendedLifetime((instance, delegate)) { app.run() }
     }
 }
