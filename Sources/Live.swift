@@ -16,6 +16,18 @@ struct Target: Equatable {
         !builtin && !mirrored && vendor == 1556 && model == 802
     }
 
+    // A resolution/rotation change can temporarily make the panel unsuitable
+    // for capture. It is still connected, so keep the user's preference.
+    static func isConnected() -> Bool {
+        var ids = [CGDirectDisplayID](repeating: 0, count: 32)
+        var n: UInt32 = 0
+        guard CGGetOnlineDisplayList(UInt32(ids.count), &ids, &n) == .success else { return true }
+        return ids.prefix(Int(n)).contains { id in
+            matches(builtin: CGDisplayIsBuiltin(id) != 0, mirrored: false,
+                    vendor: CGDisplayVendorNumber(id), model: CGDisplayModelNumber(id))
+        }
+    }
+
     @MainActor static func locate() -> (Target, NSScreen)? {
         let candidates = NSScreen.screens.compactMap { s -> (Target,NSScreen)? in
             guard let id = s.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? UInt32,
@@ -47,6 +59,7 @@ final class Glass: NSPanel {
         backgroundColor = .clear
         ignoresMouseEvents = true
         hidesOnDeactivate = false
+        canHide = false
         isMovable = false
         animationBehavior = .none
         level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue - 1)

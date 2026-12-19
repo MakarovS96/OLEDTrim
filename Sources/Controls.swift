@@ -114,3 +114,127 @@ struct Controls: View {
           .background(Color(white: 0.087)).tint(mint).preferredColorScheme(.dark)
     }
 }
+
+private extension View {
+    @ViewBuilder func trimGlass(tinted: Bool = false) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 21, style: .continuous)
+        if #available(macOS 26.0, *) {
+            glassEffect(.regular.tint(tinted ? mint.opacity(0.1) : Color.clear), in: shape)
+        } else {
+            background(.regularMaterial, in: shape)
+        }
+    }
+}
+
+// A separate presentation of the same session. No second capture or renderer.
+struct StatusControls: View {
+    @ObservedObject var session: Session
+    let showWindow: () -> Void
+    let quit: () -> Void
+
+    private var state: String {
+        if session.target == nil { return "TYPEC недоступен" }
+        if session.busy { return "Запуск…" }
+        return session.running ? "Коррекция включена" : "Коррекция выключена"
+    }
+
+    private func sample(_ title: String, _ image: NSImage, _ color: Color) -> some View {
+        HStack(spacing: 0) {
+            Text(title).font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(color).frame(width: 38)
+            Image(nsImage: image).interpolation(.none)
+                .frame(width: 302, height: 64, alignment: .topLeading).clipped()
+                .accessibilityLabel(title == "А" ? "Оригинал" : "С коррекцией")
+        }.background(Color(white: 0.055))
+    }
+
+    var body: some View {
+        VStack(spacing: 14) {
+            HStack(spacing: 10) {
+                Mark().scaleEffect(0.8)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("OLEDTrim").font(.system(size: 19, weight: .semibold))
+                    if let t = session.target {
+                        Text("TYPEC  ·  2048 × 1280  ·  \(t.refresh) Гц")
+                            .font(.system(size: 12)).foregroundStyle(.secondary)
+                    } else {
+                        Text("Нужен TYPEC в режиме 2048 × 1280").font(.caption)
+                    }
+                }
+                Spacer()
+                Button(action: showWindow) {
+                    Image(systemName: "macwindow").font(.system(size: 16))
+                        .frame(width: 30, height: 30)
+                }.buttonStyle(.borderless).help("Открыть окно калибровки")
+                 .accessibilityLabel("Открыть окно калибровки")
+            }
+            HStack {
+                Circle().fill(session.engaged ? mint : muted).frame(width: 8, height: 8)
+                Text(state).font(.system(size: 14, weight: .semibold))
+                Spacer()
+                Toggle("Коррекция TYPEC", isOn: Binding(get: { session.engaged }, set: { value in
+                    if value != session.engaged { session.toggle() }
+                })).labelsHidden().toggleStyle(.switch)
+                    .disabled(session.target == nil && !session.engaged)
+            }.padding(.horizontal, 16).frame(height: 52).trimGlass(tinted: session.engaged)
+            if !session.notice.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(session.notice).font(.caption).foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true).lineLimit(3)
+                    if session.permissionMissing {
+                        Button("Открыть настройки") {
+                            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!)
+                        }.buttonStyle(.borderless)
+                    }
+                }.frame(maxWidth:.infinity, alignment:.leading)
+            }
+            VStack(spacing: 8) {
+                HStack {
+                    Text("А  Оригинал").foregroundStyle(.secondary)
+                    Spacer()
+                    Text("Б  С коррекцией").foregroundStyle(mint)
+                }.font(.system(size: 12, weight: .medium)).padding(.horizontal, 4)
+                VStack(spacing: 0) {
+                    sample("А", session.original, muted)
+                    Divider()
+                    sample("Б", session.preview, mint)
+                }.clipShape(RoundedRectangle(cornerRadius: 16,style:.continuous))
+            }
+            VStack(alignment: .leading, spacing: 11) {
+                HStack {
+                    Text("Сдвиг каналов").fontWeight(.medium)
+                    Spacer()
+                    Text(String(format:"%.2f px", session.strength))
+                        .monospacedDigit().foregroundStyle(mint)
+                    Stepper("Шаг 0,01 пикселя", value: $session.strength, in: 0...0.35, step: 0.01)
+                        .labelsHidden().controlSize(.small)
+                }
+                Slider(value: $session.strength, in: 0...0.35, step: 0.01)
+                    .accessibilityLabel("Сдвиг каналов")
+                HStack {
+                    Text("Кайма сверху")
+                    Spacer()
+                    Picker("Цвет сверху",selection: $session.reverse) {
+                        Text("Розовая").tag(false)
+                        Text("Зелёная").tag(true)
+                    }.labelsHidden().pickerStyle(.segmented).frame(width: 181)
+                }
+                Divider()
+                HStack {
+                    Text("Только правая половина")
+                    Spacer()
+                    Toggle("Только правая половина", isOn: $session.split)
+                        .labelsHidden().toggleStyle(.switch).controlSize(.small)
+                }
+            }.padding(16).trimGlass()
+            HStack {
+                Button(action: { session.reset() }) { Label("Сбросить",systemImage:"arrow.counterclockwise") }
+                    .help("Сбросить настройки коррекции")
+                Spacer()
+                Button(action: quit) { Label("Выйти",systemImage:"power") }
+                    .help("Завершить OLEDTrim")
+            }.buttonStyle(.borderless).font(.system(size: 13,weight: .medium)).padding(.horizontal, 5)
+        }
+        .frame(width: 340).padding(16).tint(mint).preferredColorScheme(.dark)
+    }
+}

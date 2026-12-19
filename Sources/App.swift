@@ -1,9 +1,13 @@
 import AppKit
 import SwiftUI
 
-@MainActor final class AppDelegate: NSObject, NSApplicationDelegate {
-    private var window: NSWindow!
-    private var status: NSStatusItem!
+@MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    private(set) var window: NSWindow!
+    private(set) var status: NSStatusItem!
+    let popover = NSPopover()
+    let shortcuts = NSMenu()
+    private var resumeTask: Task<Void, Never>?
+    private var quitting = false
     private let switchItem = NSMenuItem(title: "Включить на TYPEC", action: #selector(toggle), keyEquivalent: "")
     private var session: Session!
     private var watch: Timer?
@@ -11,6 +15,7 @@ import SwiftUI
     func applicationDidFinishLaunching(_ notification: Notification) {
         do { session = try Session(Renderer()) }
         catch {
+            UserDefaults.standard.set(false, forKey: "enabled")
             NSAlert(error: error).runModal()
             NSApp.terminate(nil)
             return
@@ -18,6 +23,7 @@ import SwiftUI
         let view = NSHostingView(rootView: Controls(session: session))
         window = NSWindow(contentRect: NSRect(origin: .zero, size: view.fittingSize),
                           styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
+        window.delegate = self
         window.title = "OLEDTrim"
         window.isReleasedWhenClosed = false
         window.titleVisibility = .hidden
@@ -38,14 +44,28 @@ import SwiftUI
         appMenu.addItem(withTitle: "Завершить OLEDTrim", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         NSApp.mainMenu = menu
         status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        let shortcuts = NSMenu()
+        let content = StatusControls(session: session,
+            showWindow: { [weak self] in self?.show() },
+            quit: { NSApp.terminate(nil) })
+        let controller = NSHostingController(rootView: content)
+        controller.sizingOptions = [.preferredContentSize]
+        popover.contentViewController = controller
+        popover.behavior = .transient
+        popover.animates = false
+        popover.appearance = NSAppearance(named: .darkAqua)
         shortcuts.autoenablesItems = false
         shortcuts.addItem(withTitle: "Показать OLEDTrim", action: #selector(show), keyEquivalent: "").target = self
         switchItem.target = self
         shortcuts.addItem(switchItem)
         shortcuts.addItem(.separator())
         shortcuts.addItem(withTitle: "Завершить OLEDTrim", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        status.menu = shortcuts
+        // Keeping status.menu set would take over both mouse buttons.
+        if let button = status.button {
+            button.target = self
+            button.action = #selector(statusClicked(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            button.setAccessibilityLabel("OLEDTrim")
+        }
         session.statusChanged = { [weak self] in self?.syncStatus() }
         syncStatus()
         let nc = NotificationCenter.default
@@ -54,13 +74,46 @@ import SwiftUI
         for name in [NSWorkspace.screensDidSleepNotification, NSWorkspace.willSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
             workspace.addObserver(self, selector: #selector(suspend), name: name, object: nil)
         }
+        for name in [NSWorkspace.screensDidWakeNotification, NSWorkspace.didWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
+            workspace.addObserver(self, selector: #selector(resume), name: name, object: nil)
+        }
         watch = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.screenChanged() }
         }
         show()
+        session.restore()
     }
 
+    @objc func statusClicked(_ sender: NSStatusBarButton) {
+        handleStatusClick(sender, secondary: NSApp.currentEvent?.type == .rightMouseUp)
+    }
+
+    func handleStatusClick(_ sender: NSStatusBarButton, secondary: Bool) {
+        if secondary {
+            popover.close()
+            shortcuts.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.minY - 4), in: sender)
+        } else if popover.isShown {
+            popover.close()
+        } else {
+            popover.show(relativeTo: sender.bounds, of: sender, preferredEdge: .minY)
+            popover.contentViewController?.view.window?.makeKey()
+        }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard notification.object as? NSWindow === window, !quitting else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.quitting, !self.window.isVisible else { return }
+            NSApp.setActivationPolicy(.accessory)
+        }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
     @objc func show() {
+        popover.close()
+        if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
+        if window.isMiniaturized { window.deminiaturize(nil) }
         if let screen = Target.locate()?.1 ?? NSScreen.main {
             let r = screen.visibleFrame
             window.setFrameOrigin(NSPoint(x: (r.midX-window.frame.width/2).rounded(),
@@ -73,26 +126,48 @@ import SwiftUI
     func syncStatus() {
         switchItem.title = session.engaged ? "Остановить коррекцию" : "Включить на TYPEC"
         switchItem.isEnabled = session.engaged || session.target != nil
-        status.button?.image = NSImage(systemSymbolName: session.engaged ? "circle.lefthalf.filled" : "circle.dotted",
-                                       accessibilityDescription: "OLEDTrim")
-        status.button?.toolTip = "OLEDTrim · " + (session.engaged ? "TYPEC" : "Выкл.")
+        let symbol = session.busy ? "ellipsis.circle" :
+            (session.running ? (session.split ? "circle.righthalf.filled" : "circle.inset.filled") : "circle.dotted")
+        let detail = session.busy ? "Запуск…" :
+            (session.running ? (session.split ? "Правая половина TYPEC" : "Весь TYPEC") : "Выкл.")
+        status.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "OLEDTrim")
+        status.button?.toolTip = "OLEDTrim · " + detail
     }
 
     @objc func toggle() {
-        if !session.engaged { show() }
         session.toggle()
+        if session.permissionMissing { show() }
     }
     @objc func screenChanged() {
-        let old = session.target
         session.checkDisplay()
-        if old != session.target { syncStatus() }
     }
-    @objc func suspend() { if session.engaged { session.stop("После сна включи коррекцию повторно.") } }
+    @objc func suspend() {
+        resumeTask?.cancel()
+        session.suspend()
+    }
+
+    @objc func resume() {
+        resumeTask?.cancel()
+        resumeTask = Task { [weak self] in
+            // Allow a USB-C monitor time to reappear after wake.
+            for _ in 0..<20 {
+                if Target.isConnected() { break }
+                do { try await Task.sleep(nanoseconds: 250_000_000) } catch { return }
+            }
+            guard !Task.isCancelled, let self, !self.quitting else { return }
+            self.session.restore()
+        }
+    }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         show()
         return true
     }
-    func applicationWillTerminate(_ notification: Notification) { session?.stop() }
+    func applicationWillTerminate(_ notification: Notification) {
+        quitting = true
+        watch?.invalidate()
+        resumeTask?.cancel()
+        session?.suspend()
+    }
 }
 
 @main struct OLEDTrim {
