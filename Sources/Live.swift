@@ -69,7 +69,9 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
     private let renderer: Renderer
     private let surface: CAMetalLayer
     private let target: Target
-    private let slots = DispatchSemaphore(value: 2)
+    // Accessed only on work. The feed can disappear before the last GPU
+    // completion, so no balancing signal is required after teardown.
+    private var inFlight = 0
     private var last: CVPixelBuffer?
     private var options: Options
     private var stopped = false
@@ -110,15 +112,22 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
             event("Захват приостановлен системой.")
             return
         }
+        receive(frame)
+    }
+
+    func receive(_ frame: CVPixelBuffer, submit: (MTLCommandBuffer) -> Void = { $0.commit() }) {
+        dispatchPrecondition(condition: .onQueue(work))
+        guard !stopped else { return }
         guard CVPixelBufferGetWidth(frame) == target.width, CVPixelBufferGetHeight(frame) == target.height
         else { event("Размер экрана изменился."); return }
         last = frame
-        paint()
+        paint(submit: submit)
     }
 
-    private func paint() {
+    private func paint(submit: (MTLCommandBuffer) -> Void = { $0.commit() }) {
+        dispatchPrecondition(condition: .onQueue(work))
         guard !stopped, let buffer = last else { return }
-        guard slots.wait(timeout: .now()) == .success else { pending = true; return }
+        guard inFlight < 2 else { pending = true; return }
         pending = false
         do {
             let (holder, texture) = try renderer.wrap(buffer)
@@ -126,10 +135,9 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
             let cmd = try renderer.draw(texture, to: drawable.texture, options)
             cmd.addCompletedHandler { [weak self, holder, buffer] result in
                 withExtendedLifetime((holder, buffer)) {}
-                guard let self else { return }
-                self.slots.signal()
-                self.work.async {
-                    guard !self.stopped else { return }
+                self?.work.async { [weak self] in
+                    guard let self, !self.stopped else { return }
+                    self.inFlight -= 1
                     if let error = result.error { self.event(error.localizedDescription); return }
                     if self.pending { self.paint() }
                 }
@@ -154,9 +162,9 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
                 }
             }
             cmd.present(drawable)
-            cmd.commit()
+            inFlight += 1
+            submit(cmd)
         } catch {
-            slots.signal()
             stopped = true
             event(error.localizedDescription)
         }
@@ -235,10 +243,10 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
 
     func stop() {
         ended = true
+        feed?.end()
         glass?.orderOut(nil)
         glass?.close()
         glass = nil
-        feed?.end()
         if let stream { stream.stopCapture(completionHandler: { _ in }) }
         stream = nil
         feed = nil

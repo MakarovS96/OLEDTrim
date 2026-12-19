@@ -110,4 +110,43 @@ import Metal
     events(0.15)
     guard presented.wait(timeout: .now()) == .success else { throw Failure("No visible presentation") }
     print("PASS: presented transparent Metal layer only on",screen.localizedName,layer.drawableSize)
+    var pixelBuffer: CVPixelBuffer?
+    let attrs: [String:Any] = [kCVPixelBufferMetalCompatibilityKey as String: true,
+                               kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String:Any]]
+    guard CVPixelBufferCreate(nil, t.width, t.height, kCVPixelFormatType_32BGRA,
+                              attrs as CFDictionary, &pixelBuffer) == kCVReturnSuccess,
+          let blank = pixelBuffer else { throw Failure("Cannot create synthetic frame") }
+    CVPixelBufferLockBaseAddress(blank, [])
+    memset(CVPixelBufferGetBaseAddress(blank)!, 0, CVPixelBufferGetBytesPerRow(blank)*t.height)
+    CVPixelBufferUnlockBaseAddress(blank, [])
+    // Regression: make the last callback(s) run only AFTER Feed is destroyed.
+    // Holding submission here makes teardown deterministic even on a fast GPU.
+    for i in 0..<20 {
+        let count = 1 + i % 2
+        weak var released: Feed?
+        let commands: [MTLCommandBuffer] = autoreleasepool {
+            let feed = Feed(gpu, layer, t, Options(offset: 0.14, overlay: 1)) { _ in }
+            released = feed
+            let held = feed.work.sync {
+                var buffers: [MTLCommandBuffer] = []
+                for _ in 0..<(count == 2 ? 3 : 1) {
+                    feed.receive(blank) { buffers.append($0) }
+                }
+                return buffers
+            }
+            feed.end()
+            feed.work.sync {}
+            return held
+        }
+        guard commands.count == count, released == nil else {
+            throw Failure("Unexpected outstanding commands or Feed lifetime (cycle \(i))")
+        }
+        for command in commands { command.commit() }
+        for command in commands {
+            command.waitUntilCompleted()
+            if let error = command.error { throw error }
+        }
+        events(0.025)
+    }
+    print("PASS: 20 shutdowns, one or two late Metal completions, no live Feed retained")
 }
