@@ -10,9 +10,11 @@ import SwiftUI
     private var quitting = false
     private let switchItem = NSMenuItem(title: "Включить на TYPEC", action: #selector(toggle), keyEquivalent: "")
     private var session: Session!
+    private let login = LoginItem()
     private var watch: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let fromLogin = LoginItem.isLoginLaunch(NSAppleEventManager.shared().currentAppleEvent)
         do { session = try Session(Renderer()) }
         catch {
             UserDefaults.standard.set(false, forKey: "enabled")
@@ -20,7 +22,7 @@ import SwiftUI
             NSApp.terminate(nil)
             return
         }
-        let view = NSHostingView(rootView: Controls(session: session))
+        let view = NSHostingView(rootView: Controls(session: session, login: login))
         window = NSWindow(contentRect: NSRect(origin: .zero, size: view.fittingSize),
                           styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
         window.delegate = self
@@ -44,7 +46,7 @@ import SwiftUI
         appMenu.addItem(withTitle: "Завершить OLEDTrim", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         NSApp.mainMenu = menu
         status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        let content = StatusControls(session: session,
+        let content = StatusControls(session: session, login: login,
             showWindow: { [weak self] in self?.show() },
             quit: { NSApp.terminate(nil) })
         let controller = NSHostingController(rootView: content)
@@ -82,8 +84,19 @@ import SwiftUI
         watch = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.screenChanged() }
         }
-        show()
-        session.restore()
+        if fromLogin {
+            // Login can precede enumeration of a USB-C screen. Use the same
+            // grace period as waking from sleep before resetting the filter.
+            session.suspend()
+            resume()
+        } else {
+            show()
+            session.restore()
+        }
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        login.refresh()
     }
 
     @objc func statusClicked(_ sender: NSStatusBarButton) {
@@ -91,6 +104,7 @@ import SwiftUI
     }
 
     func handleStatusClick(_ sender: NSStatusBarButton, secondary: Bool) {
+        login.refresh()
         if secondary {
             popover.close()
             shortcuts.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.minY - 4), in: sender)
@@ -200,7 +214,7 @@ import SwiftUI
         }
         let app = NSApplication.shared
         let delegate = AppDelegate()
-        app.setActivationPolicy(.regular)
+        app.setActivationPolicy(.accessory)
         app.delegate = delegate
         withExtendedLifetime((instance, delegate)) { app.run() }
     }

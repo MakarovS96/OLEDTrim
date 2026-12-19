@@ -19,6 +19,7 @@ private struct Mark: View {
 
 struct Controls: View {
     @ObservedObject var session: Session
+    let login: LoginItem
 
     func column(_ label: String, _ image: NSImage, _ color: Color) -> some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -73,10 +74,12 @@ struct Controls: View {
                 }
                 Divider()
                 HStack {
-                    Toggle("На экране корректировать только правую половину", isOn: $session.split)
-                        .toggleStyle(.switch).controlSize(.small)
+                    Text("На экране корректировать только правую половину")
                     Spacer()
+                    Toggle("Только правая половина", isOn: $session.split)
+                        .labelsHidden().toggleStyle(.switch).controlSize(.small)
                 }
+                LoginToggle(login: login)
             }.padding(16).background(panel, in: RoundedRectangle(cornerRadius: 14))
             if !session.notice.isEmpty {
                 HStack {
@@ -129,6 +132,7 @@ private extension View {
 // A separate presentation of the same session. No second capture or renderer.
 struct StatusControls: View {
     @ObservedObject var session: Session
+    let login: LoginItem
     let showWindow: () -> Void
     let quit: () -> Void
 
@@ -226,6 +230,7 @@ struct StatusControls: View {
                     Toggle("Только правая половина", isOn: $session.split)
                         .labelsHidden().toggleStyle(.switch).controlSize(.small)
                 }
+                LoginToggle(login: login)
             }.padding(16).trimGlass()
             HStack {
                 Button(action: { session.reset() }) { Label("Сбросить",systemImage:"arrow.counterclockwise") }
