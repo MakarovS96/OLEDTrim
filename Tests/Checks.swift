@@ -1,11 +1,70 @@
 import AppKit
 import Metal
 
+// Submit real Metal passes, but only over generated pixels. Odd dimensions
+// exercise partial threadgroups at the right and bottom of the display.
+func checkMotion(_ gpu: Renderer) throws {
+    let w = 193, h = 65
+    let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: Renderer.format,
+        width: w, height: h, mipmapped: false)
+    desc.storageMode = .shared
+    desc.usage = [.shaderRead, .renderTarget]
+    let area = MTLRegionMake2D(0, 0, w, h)
+    let mask = try MotionMask(gpu.device, width: w, height: h)
+    var previous: MTLTexture?
+    func pixel(_ x: Int, _ y: Int) -> Int { (y*w+x)*4 }
+    func frame(_ ms: UInt64, _ dy: Int, split: Float = 0) throws -> [UInt8] {
+        var bytes = [UInt8](repeating: 0, count: w*h*4)
+        for y in 0..<h {
+            for x in 0..<w {
+                let top = 12 + (x < 128 ? 0 : dy)
+                let i = pixel(x, y)
+                if (top..<top+8).contains(y) {
+                    bytes[i] = 255; bytes[i+1] = 255; bytes[i+2] = 255
+                }
+                bytes[i+3] = 255
+            }
+        }
+        guard let src = gpu.device.makeTexture(descriptor: desc),
+              let dst = gpu.device.makeTexture(descriptor: desc) else { throw Failure("Motion textures") }
+        bytes.withUnsafeBytes { src.replace(region: area, mipmapLevel: 0, withBytes: $0.baseAddress!, bytesPerRow: w*4) }
+        let cmd = try gpu.draw(src, to: dst, Options(offset: 0.14, overlay: 1, split: split),
+                               motion: mask, previous: previous, nowMS: ms)
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        if let error = cmd.error { throw error }
+        previous = src
+        bytes.withUnsafeMutableBytes { dst.getBytes($0.baseAddress!, bytesPerRow: w*4, from: area, mipmapLevel: 0) }
+        return bytes
+    }
+    let first = try frame(0, 0)
+    let still = try frame(250, 0)
+    let moving = try frame(266, 8)
+    let repeated = try frame(282, 8)
+    let next = try frame(300, 16)
+    let held = try frame(549, 16)
+    let settled = try frame(550, 16)
+    let split = try frame(551, 16, split: 1)
+    guard first.allSatisfy({ $0 == 0 }), still[pixel(160,12)+3] == 255,
+          split[pixel(10,12)+3] == 0, split == settled.enumerated().map({ i, b in
+              Float((i/4)%w) + 0.5 < Float(w)*0.5 ? 0 : b
+          }), settled[pixel(192,28)+3] == 255
+    else { throw Failure("Motion warm-up, recovery or split failed") }
+    for output in [moving, repeated, next, held] {
+        guard output[pixel(10,12)+3] == 255, output[pixel(111,12)+3] == 0,
+              (0..<h).allSatisfy({ y in
+                  output[pixel(128,y)..<pixel(w,y)].allSatisfy { $0 == 0 }
+              }) else { throw Failure("Stale video pixels or lost static text") }
+    }
+    print("PASS: transparent moving region, adjacent guard, static text, 250 ms settle, split")
+}
+
 @MainActor func runTests() throws {
     func expect(_ result: Bool, _ reason: String) throws {
         if !result { throw Failure(reason) }
     }
     let gpu = try Renderer()
+    try checkMotion(gpu)
     let w = 32, h = 16
     var stripe = [UInt8]()
     for y in 0..<h {

@@ -136,6 +136,10 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
     // completion, so no balancing signal is required after teardown.
     private var inFlight = 0
     private var last: CVPixelBuffer?
+    // Compare against the last frame submitted, even when capture outruns Metal.
+    private var previous: CVPixelBuffer?
+    private var motion: MotionMask?
+    private var settleDeadline: DispatchTime?
     private var options: Options
     private var stopped = false
     private var pending = false
@@ -173,6 +177,8 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
         work.async {
             self.stopped = true
             self.last = nil
+            self.previous = nil
+            self.settleDeadline = nil
         }
         return result
     }
@@ -209,6 +215,8 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
         work.async { [weak self] in
             self?.stopped = true
             self?.last = nil
+            self?.previous = nil
+            self?.settleDeadline = nil
         }
         event(error)
     }
@@ -239,6 +247,20 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
         paint(submit: submit)
     }
 
+    // Capture can go idle as soon as a video pauses. Keep just one timer
+    // pending, and redraw once after the last change even without an idle frame.
+    private func scheduleSettle(_ deadline: DispatchTime) {
+        work.asyncAfter(deadline: deadline) { [weak self] in
+            guard let self, !self.stopped, let latest = self.settleDeadline else { return }
+            if latest > .now() {
+                self.scheduleSettle(latest)
+                return
+            }
+            self.settleDeadline = nil
+            self.paint()
+        }
+    }
+
     private func paint(submit: (MTLCommandBuffer) -> Void = { $0.commit() }) {
         dispatchPrecondition(condition: .onQueue(work))
         guard !stopped, let buffer = last else { return }
@@ -246,10 +268,22 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
         pending = false
         do {
             let (holder, texture) = try renderer.wrap(buffer)
+            if motion == nil {
+                motion = try MotionMask(renderer.device, width: target.width, height: target.height)
+            }
+            let prior = previous
+            let old = try prior.map { try renderer.wrap($0) }
             guard let drawable = surface.nextDrawable() else { throw Failure("Слой Metal недоступен.") }
-            let cmd = try renderer.draw(texture, to: drawable.texture, options)
-            cmd.addCompletedHandler { [weak self, holder, buffer] result in
-                withExtendedLifetime((holder, buffer)) {}
+            let cmd = try renderer.draw(texture, to: drawable.texture, options,
+                                        motion: motion, previous: old?.1)
+            if prior !== buffer {
+                previous = buffer
+                let deadline = DispatchTime.now() + .milliseconds(Int(MotionMask.holdMS))
+                if settleDeadline == nil { scheduleSettle(deadline) }
+                settleDeadline = deadline
+            }
+            cmd.addCompletedHandler { [weak self, holder, buffer, prior, old] result in
+                withExtendedLifetime((holder, buffer, prior, old)) {}
                 self?.work.async { [weak self] in
                     guard let self, !self.stopped else { return }
                     self.inFlight -= 1
