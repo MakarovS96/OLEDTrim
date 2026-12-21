@@ -43,10 +43,10 @@ import ScreenCaptureKit
     static let otherPort = Target(id: 456, frame: CGRect(x: -2048, y: 100, width: 2048, height: 1280),
                                   scale: 2, refresh: 60, name: "TYPEC", vendor: 1556, model: 802, serial: 0)
     static func monitor(_ id: CGDirectDisplayID, serial: UInt32, vendor: UInt32 = 4321,
-                        model: UInt32 = 222, scale: CGFloat = 1) -> Target {
+                        model: UInt32 = 222, scale: CGFloat = 1, name: String = "OLED") -> Target {
         let size = scale == 1 ? CGSize(width: 3440, height: 1440) : CGSize(width: 1512, height: 982)
         return Target(id: id, frame: CGRect(origin: CGPoint(x: -size.width, y: 90), size: size),
-                      scale: scale, refresh: 144, name: "OLED", vendor: vendor, model: model, serial: serial)
+                      scale: scale, refresh: 144, name: name, vendor: vendor, model: model, serial: serial)
     }
     let suite = "local.oledtrim.tests.lifecycle." + UUID().uuidString
     let gpu: Renderer
@@ -113,6 +113,18 @@ import ScreenCaptureKit
         return session
     }
 
+    func startTemporary(_ screen: Target) async throws -> (Session, StubJob) {
+        display = screen
+        let session = launch()
+        session.selectDisplay(screen.id)
+        try check(session.temporaryDisplay && !session.isOn, "Expected a fresh temporary profile")
+        session.applyCalibration(horizontal: -0.18, vertical: 0.12)
+        session.split = true
+        session.toggle()
+        let job = try await started(session)
+        return (session, job)
+    }
+
     func started(_ session: Session) async throws -> StubJob {
         guard let job = jobs.last else { throw Failure("No capture job created") }
         try await eventually("Waiting for a fake first frame") { job.report != nil }
@@ -148,6 +160,8 @@ private func check(_ ok: Bool, _ reason: String, line: Int = #line) throws {
                 try await body(fixture)
                 print("PASS \(name)")
             }
+
+            // MARK: - Display selection and profile identity
 
             try await test("single external display, presets, calibration preview and reset") { f in
                 let screen = Fixture.monitor(10, serial: 90)
@@ -304,6 +318,50 @@ private func check(_ ok: Bool, _ reason: String, line: Int = #line) throws {
                 }
             }
 
+            try await test("temporary profile survives a mode change on the same display") { f in
+                let screen = Fixture.monitor(10, serial: 0, vendor: 0)
+                let newMode = Fixture.monitor(screen.id, serial: 0, vendor: 0, scale: 2)
+                let (session, original) = try await f.startTemporary(screen)
+
+                f.display = newMode
+                session.selectDisplay(newMode.id)
+                session.checkDisplay()
+                let resumed = try await f.started(session)
+                try check(original.stops == 1 && f.jobs.count == 2 && f.prompts == [true, false],
+                          "Mode change should restart exactly once without requesting permission")
+                try check(session.temporaryDisplay && resumed.target == newMode && resumed.options.pixels == 2 &&
+                          resumed.options.horizontal == -0.18 && resumed.options.offset == 0.12 && resumed.options.split == 1,
+                          "Changing mode lost the temporary correction settings")
+                session.toggle()
+            }
+
+            let original = Fixture.monitor(10, serial: 90, vendor: 0)
+            let renamed = Fixture.monitor(10, serial: 90, vendor: 0, name: "Other OLED")
+            let differentSerial = Fixture.monitor(10, serial: 91, vendor: 0)
+            var differentKey = Fixture.monitor(10, serial: 90)
+            differentKey.identityConflict = true
+            for (field, replacement) in [("name", renamed), ("profile key", differentKey),
+                                         ("serial without a profile key", differentSerial)] {
+                try await test("reused temporary display ID with a different \(field) starts fresh") { f in
+                    let (session, job) = try await f.startTemporary(original)
+
+                    // The menu selection can arrive before the next display poll.
+                    f.display = replacement
+                    session.selectDisplay(replacement.id)
+                    try check(job.stops == 1 && session.temporaryDisplay && session.target == replacement,
+                              "Did not replace the outgoing temporary display")
+                    try check(!session.isOn && !session.engaged && !session.paused &&
+                              f.jobs.count == 1 && f.prompts == [true],
+                              "Reused ID with a different \(field) inherited ON or started capture")
+                    try check(session.horizontalShift == 0 && session.verticalShift == 0 && !session.split,
+                              "Reused ID with a different \(field) inherited calibration or split")
+                    job.deliver()
+                    session.checkDisplay()
+                    try check(!session.isOn && f.jobs.count == 1 && ProfileStore(f.prefs).current == nil,
+                              "Late frame or polling restored the previous temporary profile")
+                }
+            }
+
             try await test("new identity conflict clears ON without erasing calibration") { f in
                 let a = Fixture.monitor(10, serial: 0)
                 f.display = a
@@ -337,6 +395,8 @@ private func check(_ ok: Bool, _ reason: String, line: Int = #line) throws {
                 session.selectDisplay(a.id)
                 try check(job.stops == 1 && f.jobs.count == 1 && !session.isOn, "Switching displays lost a stop")
             }
+
+            // MARK: - Launch, saved settings and permissions
 
             try await test("fresh launch, quit on, relaunch on, quit off, relaunch off") { f in
                 var session = f.launch()
@@ -391,6 +451,8 @@ private func check(_ ok: Bool, _ reason: String, line: Int = #line) throws {
                 try check(!session.permissionMissing && session.notice.isEmpty, "Permission notice persisted")
                 session.toggle()
             }
+
+            // MARK: - Disconnect and resume
 
             try await test("launch and relaunch without monitor, then reconnect") { f in
                 f.prefs.set(true, forKey: "enabled")
@@ -523,6 +585,8 @@ private func check(_ ok: Bool, _ reason: String, line: Int = #line) throws {
                 _ = try await f.resume(session, on: Fixture.otherPort)
                 session.toggle()
             }
+
+            // MARK: - Capture failures, cancellation and sleep
 
             try await test("startup exception and callback failure before first frame") { f in
                 f.prefs.set(true, forKey: "enabled")
@@ -723,6 +787,8 @@ private func check(_ ok: Bool, _ reason: String, line: Int = #line) throws {
                     try check(!relaunched.isOn && f.jobs.count == count, "Mode change or relaunch ignored OFF")
                 }
             }
+
+            // MARK: - Regression checks for migration, previews and timeouts
 
             try await test("legacy signed offsets migrate and direction survives zero") { f in
                 for reverse in [false, true] {

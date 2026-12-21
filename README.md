@@ -6,9 +6,9 @@ OLEDTrim is an experimental menu bar app for Apple silicon Macs. It adjusts the 
 
 ## Download and install
 
-[**Download OLEDTrim 0.4.1 for Apple silicon**](https://github.com/MakarovS96/OLEDTrim/releases/download/v0.4.1/OLEDTrim-0.4.1.zip) · [Release notes](https://github.com/MakarovS96/OLEDTrim/releases/tag/v0.4.1) · [All releases](https://github.com/MakarovS96/OLEDTrim/releases)
+[**Download OLEDTrim 0.4.2 for Apple silicon**](https://github.com/MakarovS96/OLEDTrim/releases/download/v0.4.2/OLEDTrim-0.4.2.zip) · [Release notes](https://github.com/MakarovS96/OLEDTrim/releases/tag/v0.4.2) · [All releases](https://github.com/MakarovS96/OLEDTrim/releases)
 
-The ZIP contains **OLEDTrim.app** (version 0.4.1, build 12). If you are upgrading from 0.3.x, select your external display and check the correction settings in the calibration wizard. You can also [build from source](#build-and-test).
+The ZIP contains **OLEDTrim.app** (version 0.4.2, build 15). This update fixes a problem that could leave text outlines on screen after returning from Mission Control and closing a window. If you are upgrading from 0.3.x, select your external display and check the correction settings in the calibration wizard. You can also [build from source](#build-and-test).
 
 - Requires Apple silicon and macOS 14.4 or later.
 - Use an external display in extended desktop mode with rotation off. You can connect multiple displays and correct one at a time. The built-in screen is excluded.
@@ -86,7 +86,7 @@ Rebuilding the app changes its local signature. If macOS keeps requesting access
 
 The motion kernel compares every pixel in 32 × 32 tiles. A second kernel expands the motion mask by one surrounding tile. The correction kernel can then skip a moving pixel with one mask lookup. A delayed redraw restores correction even if the desktop stops sending frames. The app allows one overlay submission at a time and keeps only the newest pending frame.
 
-When macOS hides the overlay, OLEDTrim stops drawing and discards pending redraws. The existing capture stream keeps the latest input available. Once the overlay becomes visible again, the first pass is transparent. The filter rebuilds the motion mask and restores correction on stationary text after 250 ms. No second capture session is needed.
+When macOS hides the overlay, OLEDTrim detaches the old Metal layer and discards the previous image. On return from Mission Control, OLEDTrim stops the old capture stream and waits for a fresh frame from a new stream before restoring correction. The first pass is transparent while the filter rebuilds the motion mask. Stationary text becomes eligible for correction after 250 ms.
 
 In **0.4.1**, a Metal compute kernel writes directly to the overlay and preview textures. This avoids starting a graphics render pass for every frame or calibration sample. Both paths use the same correction function and sample the center of each pixel. The previous rendering path remains available for render-only destinations. The app uses two output buffers and a capture queue of four frames, leaving a spare slot while the current, previous and newest pending inputs are in use.
 
@@ -160,7 +160,28 @@ bash Tools/check-pixels.sh /path/to/OLEDTrim-0.4.0
 
 For a hardware check, unplug an active monitor while leaving a second one connected. Verify that the overlay disappears and the second screen remains untouched. Reconnect through another port and check that the chosen settings return. Repeat after manually stopping the filter and verify it stays off. Compare text and video on the physical panel.
 
-To check Mission Control, leave a stationary text window on the chosen display and turn on full-screen correction. Enter Mission Control for at least a second, then return to the same desktop without moving the text. Check that the overview has no displaced outlines and that the text regains a single corrected edge after it settles. Repeat with a quick exit and then with a different Space. Verify that switching apps hides settings and that **Show OLEDTrim** brings them back.
+### Mission Control regression check
+
+The live test expects the installed app in `/Applications`, one active overlay on an external display at 2×, and existing screen capture access for the test process. Use +0.14 pt vertically, 0.00 pt horizontally and full-display correction. Hide the settings window. Run the control first, then the Mission Control case. At `READY`, enter Mission Control and return to the same desktop.
+
+```sh
+bash Tools/check-mission-control.sh --control
+bash Tools/check-mission-control.sh
+bash Tools/check-mission-control.sh --static-strip
+```
+
+The test opens and closes two text windows in different locations over a plain background. It compares the test windows with and without the correction layer. A moving label outside the cleared areas verifies that the filter is still updating. With `--static-strip`, the label stays still when each window closes. This checks whether closing a window alone clears its edges.
+
+The test logs measurements and window IDs without saving images. It reports small color differences of 1–3 levels per channel separately from larger residuals.
+
+To repeat the check by hand, follow these steps.
+
+1. Enable full-display correction with a nonzero shift. Place a text window over a plain background and confirm the filter changes the edges of the text.
+2. Enter Mission Control for at least one second and return to the same desktop. Wait for correction to resume.
+3. Close the text window. Check the entire area it occupied after the image settles and again three seconds later. It must match the plain background.
+4. Open different text elsewhere. Confirm that the new letters receive correction and the previous area stays clear. Close the second window and check the background again.
+
+Repeat with a quick exit. A stationary image can look correct even when the layer has stopped updating. A missing layer can also leave a clean background, so both the clear area and the new text matter. Check that switching apps hides settings and that **Show OLEDTrim** brings them back.
 
 ## Contributing
 

@@ -12,17 +12,35 @@ import SwiftUI
     private let cancelItem = NSMenuItem(title: "Cancel Auto-Resume", action: #selector(cancelResume), keyEquivalent: "")
     private var session: Session!
     private let login = LoginItem()
-    private var watch: Timer?
+    private var displayTimer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let fromLogin = LoginItem.isLoginLaunch(NSAppleEventManager.shared().currentAppleEvent)
-        do { session = try Session(Renderer()) }
-        catch {
+        do {
+            session = try Session(Renderer())
+        } catch {
             ProfileStore(.standard).disableAfterStartupFailure()
             NSAlert(error: error).runModal()
             NSApp.terminate(nil)
             return
         }
+        configureSettingsWindow()
+        configureMainMenu()
+        configureMenuBar()
+        observeSession()
+        observeSystemEvents()
+
+        if fromLogin {
+            // At login a USB-C monitor may take as long to appear as after sleep.
+            session.suspend()
+            resume()
+        } else {
+            show()
+            session.restore()
+        }
+    }
+
+    private func configureSettingsWindow() {
         let view = NSHostingView(rootView: Controls(session: session, login: login))
         window = NSWindow(contentRect: NSRect(origin: .zero, size: view.fittingSize),
                           styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
@@ -37,6 +55,9 @@ import SwiftUI
         window.hidesOnDeactivate = true
         window.collectionBehavior = [.fullScreenAuxiliary, .moveToActiveSpace]
         window.setContentSize(view.fittingSize)
+    }
+
+    private func configureMainMenu() {
         let menu = NSMenu()
         let item = menu.addItem(withTitle: "OLEDTrim", action: nil, keyEquivalent: "")
         let appMenu = NSMenu()
@@ -46,6 +67,9 @@ import SwiftUI
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Quit OLEDTrim", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         NSApp.mainMenu = menu
+    }
+
+    private func configureMenuBar() {
         status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         let content = StatusControls(session: session, login: login,
             showWindow: { [weak self] in self?.show() },
@@ -55,6 +79,7 @@ import SwiftUI
         popover.contentViewController = controller
         popover.behavior = .transient
         popover.animates = false
+
         shortcuts.autoenablesItems = false
         shortcuts.addItem(withTitle: "Show OLEDTrim", action: #selector(show), keyEquivalent: "").target = self
         switchItem.target = self
@@ -63,6 +88,7 @@ import SwiftUI
         shortcuts.addItem(cancelItem)
         shortcuts.addItem(.separator())
         shortcuts.addItem(withTitle: "Quit OLEDTrim", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+
         // Keeping status.menu set would take over both mouse buttons.
         if let button = status.button {
             button.target = self
@@ -70,34 +96,37 @@ import SwiftUI
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
             button.setAccessibilityLabel("OLEDTrim")
         }
+    }
+
+    private func observeSession() {
         session.statusChanged = { [weak self] in self?.syncStatus() }
         session.displayChanged = { [weak self] in
             guard let self, self.window.isVisible else { return }
             self.positionWindow()
         }
         syncStatus()
+    }
+
+    private func observeSystemEvents() {
         DistributedNotificationCenter.default().addObserver(
             self, selector: #selector(reopenRequested(_:)), name: SingleInstance.reopen, object: nil)
-        let nc = NotificationCenter.default
-        nc.addObserver(self, selector: #selector(screenChanged), name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(screenChanged), name: NSApplication.didChangeScreenParametersNotification, object: nil)
+
         let workspace = NSWorkspace.shared.notificationCenter
-        for name in [NSWorkspace.screensDidSleepNotification, NSWorkspace.willSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
+        let sleepEvents = [NSWorkspace.screensDidSleepNotification, NSWorkspace.willSleepNotification,
+                           NSWorkspace.sessionDidResignActiveNotification]
+        let wakeEvents = [NSWorkspace.screensDidWakeNotification, NSWorkspace.didWakeNotification,
+                          NSWorkspace.sessionDidBecomeActiveNotification]
+        for name in sleepEvents {
             workspace.addObserver(self, selector: #selector(suspend), name: name, object: nil)
         }
-        for name in [NSWorkspace.screensDidWakeNotification, NSWorkspace.didWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
+        for name in wakeEvents {
             workspace.addObserver(self, selector: #selector(resume), name: name, object: nil)
         }
-        watch = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+
+        displayTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.screenChanged() }
-        }
-        if fromLogin {
-            // Login can precede enumeration of a USB-C screen. Use the same
-            // grace period as waking from sleep before checking the display.
-            session.suspend()
-            resume()
-        } else {
-            show()
-            session.restore()
         }
     }
 
@@ -143,11 +172,11 @@ import SwiftUI
     }
 
     private func positionWindow() {
-        if let screen = session.target.flatMap({ Target.screen(for: $0.id) }) ?? NSScreen.main {
-            let r = screen.visibleFrame
-            window.setFrameOrigin(NSPoint(x: (r.midX-window.frame.width/2).rounded(),
-                                          y: (r.midY-window.frame.height/2).rounded()))
-        }
+        guard let screen = session.settingsScreen else { return }
+        let frame = screen.visibleFrame
+        let x = (frame.midX - window.frame.width / 2).rounded()
+        let y = (frame.midY - window.frame.height / 2).rounded()
+        window.setFrameOrigin(NSPoint(x: x, y: y))
     }
 
     func syncStatus() {
@@ -155,27 +184,31 @@ import SwiftUI
         // while starting or running so it cannot paint over the preview.
         let level: NSWindow.Level = session.engaged ? .floating : .normal
         if window.level != level { window.level = level }
+
+        // While disconnected, cancelling auto-resume has its own menu item.
         switchItem.title = session.waitingForDisplay ? "Enable Correction" : session.toggleTitle
         switchItem.isEnabled = session.canToggle
         cancelItem.isHidden = !session.waitingForDisplay
-        let symbol = session.paused ? "pause.circle" : session.busy ? "ellipsis.circle" :
-            (session.running ? (session.split ? "circle.righthalf.filled" : "circle.inset.filled") : "circle.dotted")
+
         let detail = session.running && session.split ? "Right half only" : session.statusText
         let name = session.selectedDisplayName.map { " · " + $0 } ?? ""
-        status.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "OLEDTrim")
+        status.button?.image = NSImage(systemSymbolName: session.statusSymbol, accessibilityDescription: "OLEDTrim")
         status.button?.toolTip = "OLEDTrim" + name + " · " + detail
     }
 
     @objc func cancelResume() {
         session.cancelResume()
     }
+
     @objc func toggle() {
         session.toggle()
         if session.permissionMissing { show() }
     }
+
     @objc func screenChanged() {
         session.checkDisplay()
     }
+
     @objc func suspend() {
         resumeTask?.cancel()
         session.suspend()
@@ -193,6 +226,7 @@ import SwiftUI
             self.session.restore()
         }
     }
+
     @objc private func reopenRequested(_ notification: Notification) {
         if !quitting { show() }
     }
@@ -201,27 +235,22 @@ import SwiftUI
         show()
         return true
     }
+
     func applicationWillTerminate(_ notification: Notification) {
         quitting = true
         DistributedNotificationCenter.default().removeObserver(self, name: SingleInstance.reopen, object: nil)
-        watch?.invalidate()
+        displayTimer?.invalidate()
         resumeTask?.cancel()
         session?.suspend()
     }
 }
 
-@main struct OLEDTrim {
-    @MainActor static func main() {
-        if CommandLine.arguments.contains("--self-test") {
-            _ = NSApplication.shared
-            do { try runTests(); return }
-            catch { print("FAIL:", error.localizedDescription); exit(1) }
-        }
-        if CommandLine.arguments.contains("--panel-test") {
-            _ = NSApplication.shared
-            do { try testPanel(); return }
-            catch { print("FAIL:", error.localizedDescription); exit(1) }
-        }
+@main @MainActor struct OLEDTrim {
+    static func main() {
+        let arguments = CommandLine.arguments
+        if arguments.contains("--self-test") { return runCheck(runTests) }
+        if arguments.contains("--panel-test") { return runCheck(testPanel) }
+
         let instance: SingleInstance
         do {
             guard let owner = try SingleInstance.acquire() else { return }
@@ -236,5 +265,15 @@ import SwiftUI
         app.setActivationPolicy(.accessory)
         app.delegate = delegate
         withExtendedLifetime((instance, delegate)) { app.run() }
+    }
+
+    private static func runCheck(_ check: () throws -> Void) {
+        _ = NSApplication.shared
+        do {
+            try check()
+        } catch {
+            print("FAIL:", error.localizedDescription)
+            exit(1)
+        }
     }
 }

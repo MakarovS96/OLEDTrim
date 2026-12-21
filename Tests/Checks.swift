@@ -1,5 +1,6 @@
 import AppKit
 import Metal
+import ScreenCaptureKit
 
 // Submit real Metal passes, but only over generated pixels. Odd dimensions
 // exercise partial threadgroups at the right and bottom of the display.
@@ -317,7 +318,7 @@ private func checkPending(_ gpu: Renderer, _ layer: CAMetalLayer, _ target: Targ
         feed.receive(blank) { command = $0 }
         return command
     }
-    // Replacing "last" would drop the token unless the pending frame actually
+    // Replacing "latestFrame" would drop the token unless the pending frame actually
     // became the source used for motion comparison by this probe.
     guard let probe, newest != nil else { throw Failure("Latest pending frame never reached Metal") }
     // Keep the capture queue occupied until Metal finishes. The prior input
@@ -338,6 +339,26 @@ private func checkPending(_ gpu: Renderer, _ layer: CAMetalLayer, _ target: Targ
     print("PASS: latest pending frame reached Metal and prior input released while capture queue was busy")
 }
 
+// Observe real drawables on the feed queue. A skipped presentation can still
+// report completion, so check visible output separately from the settling draw.
+private final class SettleProbe: CAMetalLayer {
+    var sourceLayer: CAMetalLayer?
+    let afterHold = DispatchSemaphore(value: 0)
+    private var deadline: DispatchTime?
+
+    override func nextDrawable() -> (any CAMetalDrawable)? {
+        guard let drawable = sourceLayer?.nextDrawable() else { return nil }
+        if let deadline {
+            if DispatchTime.now() >= deadline {
+                drawable.addPresentedHandler { [afterHold] _ in afterHold.signal() }
+            }
+        } else {
+            deadline = .now() + .milliseconds(Int(MotionMask.holdMS))
+        }
+        return drawable
+    }
+}
+
 // Explicit integration check for a transparent, click-through panel. No TCC
 // access: a blank texture is supplied by the test itself.
 @MainActor func testPanel() throws {
@@ -354,13 +375,7 @@ private func checkPending(_ gpu: Renderer, _ layer: CAMetalLayer, _ target: Targ
     guard available.count == 1, let t = available.first, let screen = Target.screen(for: t.id)
     else { throw Failure("Panel test requires exactly one eligible external display") }
     let gpu = try Renderer()
-    let layer = CAMetalLayer()
-    layer.device = gpu.device
-    layer.pixelFormat = Renderer.format
-    layer.maximumDrawableCount = 2
-    layer.framebufferOnly = false
-    layer.isOpaque = false
-    layer.colorspace = Renderer.space
+    let layer = gpu.makeOverlayLayer()
     let panel = Glass(t, layer: layer)
     defer { panel.orderOut(nil); panel.close() }
     panel.orderFrontRegardless()
@@ -402,25 +417,67 @@ private func checkPending(_ gpu: Renderer, _ layer: CAMetalLayer, _ target: Targ
     guard presented.wait(timeout: .now()) == .success else { throw Failure("No visible presentation") }
     print("PASS: presented transparent Metal layer only on",screen.localizedName,layer.drawableSize)
     let blank = try blankFrame(t)
+    let options = Options(offset: 0.14, pixels: Float(t.scale), overlay: 1)
+    let interrupted = Feed(gpu, layer, t, options) { _ in }
+    interrupted.retire()
+    guard interrupted.beginReplacement() else { throw Failure("Could not prepare a replacement") }
+    interrupted.retire()
+    guard !interrupted.beginReplacement() else { throw Failure("Duplicate stream replacement") }
+    interrupted.stoppedWithError(NSError(domain: SCStreamError.errorDomain, code: SCStreamError.Code.userStopped.rawValue))
+    guard !interrupted.finishReplacement(), interrupted.end() == .userStopped else {
+        throw Failure("A replacement ignored Stop Sharing")
+    }
+
+    let old = Feed(gpu, layer, t, options) { _ in }
+    let held: MTLCommandBuffer? = old.work.sync {
+        var command: MTLCommandBuffer?
+        old.receive(blank) { command = $0 }
+        return command
+    }
+    guard let held else { throw Failure("No pre-occlusion command") }
+    old.retire()
+    panel.clearOverlay()
+    try old.work.sync {
+        var submitted = false
+        weak var hidden: NSObject?
+        try autoreleasepool {
+            let token = NSObject()
+            hidden = token
+            old.receive(try blankFrame(t, token: token)) { _ in submitted = true }
+        }
+        guard !submitted, hidden == nil else { throw Failure("Hidden frame submitted or retained") }
+    }
+    guard old.beginReplacement(), old.finishReplacement() else {
+        throw Failure("The old feed could not be retired")
+    }
+    let freshLayer = gpu.makeOverlayLayer()
+    panel.install(freshLayer, for: t)
+    held.commit()
+    held.waitUntilCompleted()
+    events(0.1)
+    guard panel.contentView?.layer === freshLayer else { throw Failure("Old layer survived exposure") }
     let restored = DispatchSemaphore(value: 0)
-    let feed = Feed(gpu, layer, t, Options(offset: 0.14, pixels: Float(t.scale), overlay: 1)) { error in
+    let probe = SettleProbe()
+    probe.sourceLayer = freshLayer
+    let feed = Feed(gpu, probe, t, options) { error in
         if error == nil { restored.signal() }
     }
-    feed.setVisible(false)
-    let drewWhileHidden = feed.work.sync {
-        var submitted = false
-        feed.receive(blank) { _ in submitted = true }
-        return submitted
+    feed.work.sync { feed.receive(blank) }
+    func received(_ signal: DispatchSemaphore) -> Bool {
+        let deadline = DispatchTime.now() + .seconds(2)
+        while signal.wait(timeout: .now()) != .success {
+            if DispatchTime.now() >= deadline { return false }
+            events(0.04)
+        }
+        return true
     }
-    guard !drewWhileHidden else { throw Failure("Submitted a drawable while occluded") }
-    feed.setVisible(true)
-    events(0.6)
+    let redrew = received(restored) && received(probe.afterHold)
     feed.end()
-    guard restored.wait(timeout: .now()) == .success else {
-        throw Failure("A static screen did not redraw after exposure")
+    guard redrew else {
+        throw Failure("Missing visible output or settling redraw after exposure")
     }
-    print("PASS: hidden input restored without a second capture frame")
-    try checkPending(gpu, layer, t, blank)
+    print("PASS: retired feed, Stop Sharing, and visible output after a fresh frame settled")
+    try checkPending(gpu, freshLayer, t, blank)
     events(0.05)
     // Regression: make the last callback(s) run only AFTER Feed is destroyed.
     // Holding submission here makes teardown deterministic even on a fast GPU.
@@ -428,7 +485,7 @@ private func checkPending(_ gpu: Renderer, _ layer: CAMetalLayer, _ target: Targ
         let frames = i.isMultiple(of: 2) ? 1 : 3
         weak var released: Feed?
         let commands: [MTLCommandBuffer] = autoreleasepool {
-            let feed = Feed(gpu, layer, t, Options(offset: 0.14, pixels: Float(t.scale), overlay: 1)) { _ in }
+            let feed = Feed(gpu, freshLayer, t, options) { _ in }
             released = feed
             let held = feed.work.sync {
                 var buffers: [MTLCommandBuffer] = []

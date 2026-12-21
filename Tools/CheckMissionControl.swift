@@ -1,0 +1,426 @@
+// Real-display regression. Run with Tools/check-mission-control.sh.
+// The operator enters and leaves Mission Control once at READY. No input is synthesized.
+import AppKit
+import ScreenCaptureKit
+
+private let start = ProcessInfo.processInfo.systemUptime
+private var now: TimeInterval { ProcessInfo.processInfo.systemUptime - start }
+
+private func log(_ line: String) {
+    print(String(format: "+%.3f %@", now, line))
+    fflush(stdout)
+}
+
+private enum Issue: Error {
+    case permission, app, display, glass, transitionMissing, background, card, obstructed, buffer
+    case invalidReference, noCorrection, drift, residual, timing
+}
+
+private func wait(until time: TimeInterval) async throws {
+    let remaining = time - now
+    if remaining > 0 { try await Task.sleep(nanoseconds: UInt64(remaining * 1e9)) }
+}
+
+// Two disjoint 352 × 96 pt test areas and one strip outside the area being cleared.
+// The strip normally moves on every window change. With --static-strip, closing
+// a card leaves the backdrop untouched. Opening B always moves the strip.
+private let width = 704, height = 160
+private let dark = NSColor(white: 0.12, alpha: 1)
+private enum Side: String { case left = "A", right = "B" }
+
+private final class Pattern: NSView {
+    var side: Side?
+    var phase = 0 { didSet { needsDisplay = true } }
+    override var isOpaque: Bool { true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        dark.setFill()
+        bounds.fill()
+        func label(_ text: String, _ x: Int, _ y: Int, _ size: CGFloat) {
+            (text as NSString).draw(at: NSPoint(x: x, y: y), withAttributes: [
+                .font: NSFont.systemFont(ofSize: size), .foregroundColor: NSColor(white: 0.91, alpha: 1)
+            ])
+        }
+        if let side {
+            for (index, size) in [17.0, 14.0, 11.0].enumerated() {
+                label("OLEDTrim \(side.rawValue) · Aa Bb 0123 · Текст", 16, 65 - 27 * index, size)
+            }
+            NSColor.white.setFill()
+            for i in 0..<6 { NSRect(x: 315, y: 14 + i * 12, width: 22, height: 1 + i % 3).fill() }
+        } else {
+            // 16 pt of padding all around the sampled area.
+            label("Live \(phase) · OLEDTrim", 24 + phase * 176, 24, 14)
+        }
+    }
+}
+
+private struct Window {
+    let id: CGWindowID
+    let pid: pid_t
+    let level: Int
+    let frame: CGRect
+
+    init?(_ entry: [String: Any]) {
+        guard let id = entry[kCGWindowNumber as String] as? CGWindowID,
+              let pid = entry[kCGWindowOwnerPID as String] as? pid_t,
+              let level = entry[kCGWindowLayer as String] as? Int,
+              let bounds = entry[kCGWindowBounds as String] as? [String: Any],
+              let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary) else { return nil }
+        self.id = id
+        self.pid = pid
+        self.level = level
+        self.frame = frame
+    }
+}
+
+private func visibleWindows() throws -> [Window] {
+    guard let list = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID)
+        as? [[String: Any]] else { throw Issue.permission }
+    return list.compactMap(Window.init)
+}
+
+private struct Frame {
+    let raw: [UInt8]
+    let composite: [UInt8]
+
+    // All samples come from the same fixed 2x rectangle. Only counts are logged.
+    func valid(_ side: Side?, phase: Int) throws -> Bool {
+        var bright = [0, 0, 0], corrected = bright
+        var residual = 0, weakResidual = 0, offEdge = 0, peak = 0
+        let background = Int(raw[1])
+        guard (8...96).contains(background) else { throw Issue.background }
+        let stride = width * 2 * 4
+        for y in 2..<(height * 2 - 2) {
+            for x in 2..<(width * 2 - 2) {
+                let i = y * stride + x * 4
+                let region = y < 224 ? (x < width ? 0 : 1) : 2
+                let active = region == 2 ? x / 352 == phase : (region == 0 ? side == .left : side == .right)
+                guard raw[i + 3] == 255, composite[i + 3] == 255 else { throw Issue.invalidReference }
+                if raw[i + 1] > 180 { bright[region] += 1 }
+                var delta = 0
+                for c in i...i+2 {
+                    if !active && abs(Int(raw[c]) - background) > 3 { throw Issue.invalidReference }
+                    delta = max(delta, abs(Int(composite[c]) - Int(raw[c])))
+                }
+                if !active {
+                    if delta > 3 { residual += 1 }
+                    else if delta > 0 { weakResidual += 1 }
+                    peak = max(peak, delta)
+                } else if delta > 3 {
+                    corrected[region] += 1
+                    let edge = [-stride, -4, 4, stride].contains {
+                        abs(Int(raw[i + 1]) - Int(raw[i + 1 + $0])) > 2
+                    }
+                    if !edge { offEdge += 1 }
+                }
+            }
+        }
+        log("A/B/strip phase=\(phase) bright=\(bright) corrected=\(corrected) residual=\(residual) weak1to3=\(weakResidual) peak=\(peak) offEdge=\(offEdge)")
+        guard bright[2] > 100, side != .left || bright[0] > 600, side != .right || bright[1] > 600
+        else { throw Issue.invalidReference }
+        return residual == 0 && offEdge == 0 && corrected[2] > 100 &&
+            (side != .left || corrected[0] > 300) && (side != .right || corrected[1] > 300)
+    }
+
+    // Quantization can vary at the same text edges. Compare the signed RGB
+    // corrections at strong edges over all integer displacements up to 3 px.
+    func checkAlignment(with other: Frame) throws {
+        let row = width * 2 * 4
+        var strong = [Int]()
+        for y in 4..<(height * 2 - 4) {
+            for x in 4..<(width * 2 - 4) {
+                let i = y * row + x * 4
+                if (i...i+2).contains(where: { abs(Int(raw[$0]) - Int(composite[$0])) > 8 }) {
+                    strong.append(i)
+                }
+            }
+        }
+        guard strong.count > 300 else { throw Issue.noCorrection }
+        var best = Int.max, second = Int.max, dx = 0, dy = 0
+        for y in -3...3 {
+            for x in -3...3 {
+                let offset = y * row + x * 4
+                var error = 0
+                for i in strong {
+                    for j in i...i+2 {
+                        let before = Int(composite[j]) - Int(raw[j])
+                        let after = Int(other.composite[j + offset]) - Int(other.raw[j + offset])
+                        error += abs(before - after)
+                    }
+                }
+                if error < best {
+                    second = best
+                    best = error
+                    dx = x
+                    dy = y
+                } else {
+                    second = min(second, error)
+                }
+            }
+        }
+        log("strong=\(strong.count) shiftPixels=\(dx),\(dy) error=\(best) runnerUp=\(second)")
+        guard dx == 0, dy == 0, best < second else { throw Issue.drift }
+    }
+}
+
+@MainActor
+private final class Probe {
+    private let pid: pid_t
+    private let displayID: CGDirectDisplayID
+    private let display, area, outer, panelFrame: CGRect
+    private let background: NSPanel
+    private let strip: Pattern
+    private let staticStrip: Bool
+    private var card: NSPanel?
+    private var closed: Set<CGWindowID> = []
+    private var glass: CGWindowID = 0
+
+    init(staticStrip: Bool) throws {
+        self.staticStrip = staticStrip
+        let apps = NSRunningApplication.runningApplications(withBundleIdentifier: "local.oledtrim.mac")
+        guard apps.count == 1, let app = apps.first,
+              app.bundleURL?.path == "/Applications/OLEDTrim.app" else { throw Issue.app }
+        let process = app.processIdentifier
+        pid = process
+        let layers = try visibleWindows().filter { $0.pid == process && $0.level == 2 }
+        guard layers.count == 1, let layer = layers.first else { throw Issue.glass }
+        let screens = NSScreen.screens.filter {
+            guard let id = $0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+            else { return false }
+            return CGDisplayBounds(id.uint32Value) == layer.frame
+        }
+        guard screens.count == 1, let screen = screens.first, screen.backingScaleFactor == 2,
+              let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+        else { throw Issue.display }
+        displayID = number.uint32Value
+        display = CGDisplayBounds(displayID)
+        guard CGDisplayIsBuiltin(displayID) == 0, CGDisplayIsInMirrorSet(displayID) == 0,
+              CGDisplayRotation(displayID) == 0, display.width > 760, display.height > 240 else { throw Issue.display }
+        area = CGRect(x: floor(display.midX) - 352, y: floor(display.midY) - 80, width: CGFloat(width), height: CGFloat(height))
+        outer = area.insetBy(dx: -16, dy: -16)
+        panelFrame = CGRect(x: screen.frame.minX + outer.minX - display.minX,
+                            y: screen.frame.maxY - outer.maxY + display.minY, width: outer.width, height: outer.height)
+        strip = Pattern(frame: CGRect(origin: .zero, size: panelFrame.size))
+        background = Self.panel(panelFrame, strip)
+    }
+
+    private static func panel(_ frame: CGRect, _ pattern: Pattern) -> NSPanel {
+        let panel = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
+                            backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
+        panel.isOpaque = true
+        panel.backgroundColor = dark
+        panel.ignoresMouseEvents = true
+        panel.isMovable = false
+        panel.hasShadow = false
+        panel.canHide = false
+        panel.hidesOnDeactivate = false
+        panel.animationBehavior = .none
+        panel.level = NSWindow.Level(rawValue: 1)
+        panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
+        panel.contentView = pattern
+        return panel
+    }
+
+    private func show(_ side: Side) {
+        let frame = CGRect(x: panelFrame.minX + 16 + (side == .left ? 0 : 352),
+                           y: panelFrame.maxY - 16 - 96, width: 352, height: 96)
+        let pattern = Pattern(frame: CGRect(origin: .zero, size: frame.size))
+        pattern.side = side
+        let panel = Self.panel(frame, pattern)
+        card = panel
+        strip.phase = side == .left ? 0 : 2
+        panel.orderFrontRegardless()
+        log("shown \(side.rawValue) id=\(panel.windowNumber)")
+    }
+
+    private func closeCard() {
+        guard let card else { return }
+        let id = CGWindowID(card.windowNumber)
+        card.orderOut(nil)
+        card.close()
+        self.card = nil
+        closed.insert(id)
+        if !staticStrip { strip.phase += 1 }
+        log("closed id=\(id)")
+    }
+
+    func cleanup() {
+        card?.close()
+        background.close()
+    }
+
+    private func layer(in windows: [Window]) throws -> CGWindowID? {
+        let layers = windows.filter { $0.pid == pid && $0.level == 2 }
+        guard layers.count <= 1, layers.allSatisfy({ $0.frame == display }) else { throw Issue.glass }
+        return layers.first?.id
+    }
+
+    // Check ordering before and after every sample. A closed card still on screen,
+    // a missing backdrop, or another window over our crop invalidates the measurement.
+    private func scene() throws -> [Window] {
+        guard CGPreflightScreenCaptureAccess() else { throw Issue.permission }
+        let windows = try visibleWindows()
+        guard try layer(in: windows) == glass else { throw Issue.glass }
+        guard let index = windows.firstIndex(where: {
+            $0.pid == getpid() && $0.id == CGWindowID(background.windowNumber) && $0.frame == outer
+        }) else { throw Issue.background }
+        let relevant = windows[...index].filter { $0.frame.intersects(area.insetBy(dx: -2, dy: -2)) }
+        guard relevant.first?.id == glass else { throw Issue.obstructed }
+        let own = relevant.filter { $0.pid == getpid() }
+        guard own.count == (card == nil ? 1 : 2), relevant.count == own.count + 1,
+              !windows.contains(where: { $0.pid == getpid() && closed.contains($0.id) }) else { throw Issue.card }
+        if let card, own.first?.id != CGWindowID(card.windowNumber) { throw Issue.card }
+        return relevant
+    }
+
+    // Never ask for desktop pixels. The allowlist contains only our opaque test
+    // windows and, for the composite, the verified foreground OLEDTrim layer.
+    private func capture(_ overlay: Bool) async throws -> [UInt8] {
+        let expected = try scene().filter { overlay || $0.pid == getpid() }
+        let available = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+        guard let slot = available.displays.first(where: { $0.displayID == displayID && $0.frame == display })
+        else { throw Issue.display }
+        let allowed = try expected.map { item -> SCWindow in
+            guard let found = available.windows.first(where: {
+                $0.windowID == item.id && $0.isOnScreen && $0.owningApplication?.processID == item.pid &&
+                $0.windowLayer == item.level && $0.frame == item.frame
+            }) else { throw Issue.obstructed }
+            return found
+        }
+        let filter = SCContentFilter(display: slot, including: allowed)
+        filter.includeMenuBar = false
+        let config = SCStreamConfiguration()
+        config.sourceRect = area.offsetBy(dx: -display.minX, dy: -display.minY)
+        config.width = width * 2
+        config.height = height * 2
+        config.pixelFormat = kCVPixelFormatType_32BGRA
+        config.showsCursor = false
+        config.capturesAudio = false
+        config.captureResolution = .best
+        config.colorSpaceName = CGColorSpace.displayP3
+        _ = try scene()
+        let sample = try await SCScreenshotManager.captureSampleBuffer(contentFilter: filter, configuration: config)
+        _ = try scene()
+        guard let buffer = CMSampleBufferGetImageBuffer(sample),
+              CVPixelBufferGetWidth(buffer) == config.width, CVPixelBufferGetHeight(buffer) == config.height,
+              CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
+              CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { throw Issue.buffer }
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(buffer) else { throw Issue.buffer }
+        let row = config.width * 4
+        var bytes = [UInt8](repeating: 0, count: row * config.height)
+        bytes.withUnsafeMutableBytes { destination in
+            for j in 0..<config.height {
+                memcpy(destination.baseAddress! + j * row, base + j * CVPixelBufferGetBytesPerRow(buffer), row)
+            }
+        }
+        return bytes
+    }
+
+    private func readFrame(since event: TimeInterval) async throws -> Frame {
+        let image = try await capture(true)
+        log(String(format: "glass=%u phase=%d sampleAfter=%.3f", glass, strip.phase, now - event))
+        return Frame(raw: try await capture(false), composite: image)
+    }
+
+    private func transition() async throws {
+        log("READY enter Mission Control once and return to this desktop")
+        var hidden = false
+        let deadline = now + 60
+        while now < deadline {
+            try await wait(until: now + 0.06)
+            let id = try layer(in: visibleWindows())
+            if !hidden && id == nil {
+                hidden = true
+                log("glass visible=false id=\(glass)")
+            } else if hidden, let id {
+                log("glass visible=true id=\(id) previous=\(glass)")
+                glass = id
+                return
+            } else if let id, id != glass {
+                throw Issue.transitionMissing
+            }
+        }
+        throw Issue.transitionMissing
+    }
+
+    private func verifyClosure() async throws -> Bool {
+        closeCard()
+        let closedAt = now
+        var clean = true
+        for delay in [0.65, 3.0] {
+            try await wait(until: closedAt + delay)
+            let frame = try await readFrame(since: closedAt)
+            guard now - closedAt < delay + 0.75 else { throw Issue.timing }
+            if try !frame.valid(nil, phase: strip.phase) {
+                if delay == 3 { throw Issue.residual }
+                clean = false
+            }
+        }
+        return clean
+    }
+
+    func run(control: Bool) async throws {
+        guard let id = try layer(in: visibleWindows()) else { throw Issue.glass }
+        glass = id
+        log("mode=\(control ? "control" : "mission") staticStrip=\(staticStrip) pid=\(pid) display=\(displayID) glass visible=true id=\(glass)")
+        background.orderFrontRegardless()
+        show(.left)
+        let startedAt = now
+        try await wait(until: startedAt + 1.6)
+        let before = try await readFrame(since: startedAt)
+        guard try before.valid(.left, phase: 0) else { throw Issue.noCorrection }
+
+        if !control { try await transition() }
+        let returnedAt = now
+        try await wait(until: returnedAt + 1.8)
+        let after = try await readFrame(since: returnedAt)
+        guard try after.valid(.left, phase: 0) else { throw Issue.noCorrection }
+        try before.checkAlignment(with: after)
+        if staticStrip {
+            // Replicate the original stationary card's last sample just before dismissal.
+            try await wait(until: returnedAt + 2.8)
+            let settled = try await readFrame(since: returnedAt)
+            guard try settled.valid(.left, phase: 0) else { throw Issue.noCorrection }
+            try before.checkAlignment(with: settled)
+        }
+
+        let cleanA = try await verifyClosure()
+        show(.right)
+        let movedAt = now
+        try await wait(until: movedAt + 1.6)
+        let moved = try await readFrame(since: movedAt)
+        guard try moved.valid(.right, phase: 2) else { throw Issue.noCorrection }
+        let cleanB = try await verifyClosure()
+        guard cleanA && cleanB else { throw Issue.residual }
+    }
+}
+
+let arguments = Array(CommandLine.arguments.dropFirst())
+guard arguments.allSatisfy({ ["--control", "--static-strip"].contains($0) }) else {
+    log("Usage: check-mission-control.sh [--control] [--static-strip]")
+    exit(2)
+}
+guard CGPreflightScreenCaptureAccess() else {
+    log("STOP no existing screen access")
+    exit(2)
+}
+let app = NSApplication.shared
+app.setActivationPolicy(.accessory)
+Task { @MainActor in
+    do {
+        let probe = try Probe(staticStrip: arguments.contains("--static-strip"))
+        defer { probe.cleanup() }
+        try await probe.run(control: arguments.contains("--control"))
+        log("PASS")
+    } catch let error as Issue {
+        log("FAIL \(error)")
+        exit(1)
+    } catch {
+        log("FAIL capture error code=\((error as NSError).code)")
+        exit(1)
+    }
+    app.terminate(nil)
+}
+app.run()

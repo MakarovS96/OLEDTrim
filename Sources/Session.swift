@@ -3,9 +3,14 @@ import AppKit
 @MainActor protocol CaptureJob: AnyObject {
     var target: Target { get }
     var ready: Bool { get }
+    var needsStartupTimeout: Bool { get }
     func start(_ callback: @escaping @MainActor (Error?) -> Void) async throws
     func update(_ value: Options)
     func stop() -> StopDisposition
+}
+
+extension CaptureJob {
+    var needsStartupTimeout: Bool { !ready }
 }
 
 extension Live: CaptureJob {}
@@ -15,6 +20,24 @@ extension Live: CaptureJob {}
 @MainActor final class Session: ObservableObject {
     typealias Factory = @MainActor (Target, Renderer, Options) -> any CaptureJob
     typealias PreviewSample = @Sendable (Renderer, [UInt8], Options) throws -> [UInt8]
+
+    private enum CapturePhase { case idle, starting, running }
+
+    private enum DisplaySelection: Equatable {
+        case disconnected
+        case unsupported
+        case ambiguous(String)
+        case saved(Target)
+        case temporary(Target)
+
+        var target: Target? {
+            switch self {
+            case .saved(let display), .temporary(let display): return display
+            case .disconnected, .unsupported, .ambiguous: return nil
+            }
+        }
+    }
+
     private let renderer: Renderer
     private var strip: TestStrip
     private let previewSample: PreviewSample
@@ -26,25 +49,31 @@ extension Live: CaptureJob {}
     private let connected: @MainActor (String) -> Bool
     private let permission: @MainActor (Bool) -> Bool
     private let makeJob: Factory
+
     @Published private(set) var original: NSImage
     @Published private(set) var preview: NSImage
     @Published private(set) var previewError = ""
     @Published private(set) var displays: [Target] = []
-    @Published private(set) var target: Target?
-    @Published private(set) var displayConnected = false
-    @Published private(set) var temporaryDisplay = false
+    @Published private var selection: DisplaySelection = .disconnected
     @Published var calibrationTarget: Target?
-    @Published private(set) var running = false
-    @Published private(set) var busy = false
+    @Published private var capturePhase: CapturePhase = .idle
     @Published private(set) var notice = ""
     @Published private(set) var permissionMissing = false
     @Published private var profile: DisplayProfile
     @Published private var suspended = true
     private var live: (any CaptureJob)?
-    private var timeout: Task<Void, Never>?
+    private var startupTimeout: Task<Void, Never>?
     var statusChanged: (() -> Void)?
     var displayChanged: (() -> Void)?
 
+    // MARK: - Selected display and settings
+
+    var target: Target? { selection.target }
+    var displayConnected: Bool { target != nil || selection == .unsupported }
+    var temporaryDisplay: Bool {
+        if case .temporary = selection { return true }
+        return false
+    }
     var selectedDisplayID: CGDirectDisplayID? { target?.id }
     var selectedDisplayName: String? { target?.name ?? (store.selected == nil ? nil : profile.name) }
     var preset: PanelPreset { profile.preset }
@@ -80,18 +109,20 @@ extension Live: CaptureJob {}
             statusChanged?()
         }
     }
-    private var desired: Bool {
+    private var enabledPreference: Bool {
         get { profile.enabled }
         set { profile.enabled = newValue; store.update(profile) }
     }
-    var engaged: Bool { running || busy }
-    var paused: Bool { desired && !engaged }
+    var busy: Bool { capturePhase == .starting }
+    var running: Bool { capturePhase == .running }
+    var engaged: Bool { capturePhase != .idle }
+    var paused: Bool { enabledPreference && !engaged }
     var waitingForDisplay: Bool { paused && !displayConnected }
-    var isOn: Bool { engaged || (desired && displayConnected) }
+    var isOn: Bool { engaged || (enabledPreference && displayConnected) }
     var canToggle: Bool { isOn || (!suspended && target != nil) }
     var message: String {
         if !notice.isEmpty { return notice }
-        if target == nil && displayConnected {
+        if selection == .unsupported {
             return "Use an extended display with mirroring and rotation off."
         }
         return previewError
@@ -158,11 +189,13 @@ extension Live: CaptureJob {}
     }
 
     func reset() {
-        let enabled = desired
+        let enabled = enabledPreference
         profile = target.map(DisplayProfile.initial) ?? DisplayProfile(name: profile.name)
         profile.enabled = enabled
         saveSettings()
     }
+
+    // MARK: - Previews
 
     // Wizard candidates never change the active filter or preferences.
     func calibrationPreview(horizontal: Double, vertical: Double) async -> NSImage? {
@@ -219,12 +252,7 @@ extension Live: CaptureJob {}
         }
     }
 
-    func restore() {
-        suspended = false
-        checkDisplay()
-        if desired && !engaged { start(interactive: false) }
-        statusChanged?()
-    }
+    // MARK: - Display selection
 
     func selectDisplay(_ id: CGDirectDisplayID) {
         reconcile(available(), selectedID: id)
@@ -234,68 +262,90 @@ extension Live: CaptureJob {}
         reconcile(available(), selectedID: nil)
     }
 
-    // Resolve the stored identity against the current list every time. The
-    // selected display may disappear while an unrelated display stays online.
     private func reconcile(_ list: [Target], selectedID: CGDirectDisplayID?) {
         if displays != list { displays = list }
-        let key = store.selected
-        var now: Target?
-        var temporary = false
-        var needsChoice = false
-        if let id = selectedID {
-            guard let selected = list.first(where: { $0.id == id }) else { return }
-            now = selected
-            temporary = selected.profileKey == nil || selected.identityConflict ||
-                list.filter { $0.profileKey == selected.profileKey }.count != 1
-        } else if temporaryDisplay, let target {
-            now = list.first { $0.id == target.id && $0.profileKey == target.profileKey && $0.name == target.name }
-            temporary = now != nil
-        } else if let key {
-            let matches = list.filter { key == ProfileStore.unclaimed ? $0.isLegacyPanel : $0.profileKey == key }
-            needsChoice = matches.count > 1 || matches.contains {
-                $0.identityConflict || (key == ProfileStore.unclaimed && $0.legacyConflict)
-            }
-            if !needsChoice { now = matches.first }
-        } else if !store.requireSelection, list.count == 1, list[0].profileKey != nil, !list[0].identityConflict {
-            now = list[0]
-        }
-        let present = now != nil || (!needsChoice && (key.map { connected($0) } ?? false))
-        guard target != now || displayConnected != present || needsChoice || temporary != temporaryDisplay else { return }
+        guard let next = resolveDisplay(in: list, selectedID: selectedID), next != selection else { return }
 
-        // Release before switching the store: a pending system Stop Sharing
-        // must be applied to the outgoing profile, never the incoming one.
+        // Stop before switching profiles. A pending Stop Sharing belongs to
+        // the outgoing display, even if the incoming display is already here.
         if let live {
-            let samePanelMoved = now != nil && now?.profileKey == live.target.profileKey
-            let oldStillVisible = list.contains { $0.id == live.target.id }
-            let removed = !needsChoice && !oldStillVisible &&
-                (samePanelMoved || !(live.target.profileKey.map { connected($0) } ?? false))
-            releaseCapture(displayRemoved: removed)
+            releaseCapture(displayRemoved: lostConnection(to: live.target, in: list, next: next))
         }
-        let prior = target
-        let wasTemporary = temporaryDisplay
+        let previous = selection
         calibrationTarget = nil
-        target = now
-        displayConnected = present
-        temporaryDisplay = temporary
+        selection = next
         notice = ""
         permissionMissing = false
-        if needsChoice {
+        applyProfile(for: next, replacing: previous)
+        refreshPreview()
+        if enabledPreference && target != nil { start(interactive: false) }
+        if target != nil && previous.target != target { displayChanged?() }
+        statusChanged?()
+    }
+
+    // A stale menu click must not deselect the current display. Only a
+    // missing explicit ID returns nil; disconnection is a real transition.
+    private func resolveDisplay(in list: [Target], selectedID: CGDirectDisplayID?) -> DisplaySelection? {
+        if let id = selectedID {
+            guard let display = list.first(where: { $0.id == id }) else { return nil }
+            guard let key = display.profileKey, !display.identityConflict,
+                  list.filter({ $0.profileKey == key }).count == 1 else { return .temporary(display) }
+            return .saved(display)
+        }
+
+        if case .temporary(let current) = selection {
+            guard let display = list.first(where: current.matchesTemporaryDisplay) else { return .disconnected }
+            return .temporary(display)
+        }
+
+        if let key = store.selected {
+            let legacy = key == ProfileStore.unclaimed
+            let matches = list.filter { legacy ? $0.isLegacyPanel : $0.profileKey == key }
+            guard let display = matches.first else { return connected(key) ? .unsupported : .disconnected }
+            guard matches.count == 1, !display.identityConflict, !(legacy && display.legacyConflict)
+            else { return .ambiguous(key) }
+            return .saved(display)
+        }
+
+        // A conflict stays visible until the user chooses a display.
+        if store.requireSelection { return selection }
+        guard list.count == 1, let display = list.first, display.profileKey != nil,
+              !display.identityConflict else { return .disconnected }
+        return .saved(display)
+    }
+
+    private func lostConnection(to old: Target, in list: [Target], next: DisplaySelection) -> Bool {
+        if case .ambiguous = next { return false }
+        if list.contains(where: { $0.id == old.id }) { return false }
+        // A port change can remove and reconnect the same panel in one update.
+        if let replacement = next.target, replacement.profileKey == old.profileKey { return true }
+        guard let key = old.profileKey else { return true }
+        return !connected(key)
+    }
+
+    private func applyProfile(for next: DisplaySelection, replacing previous: DisplaySelection) {
+        switch next {
+        case .saved(let display):
+            profile = store.select(display)
+        case .temporary(let display):
+            if case .temporary(let prior) = previous, prior.matchesTemporaryDisplay(display) { return }
+            store.requireManualSelection(conflicting: display.profileKey)
+            profile = .initial(for: display)
+        case .ambiguous(let key):
             store.requireManualSelection(conflicting: key)
             profile = DisplayProfile(name: "")
             notice = "Multiple displays match this profile. Choose a display manually."
-        } else if temporary {
-            if !wasTemporary || prior?.id != now?.id {
-                store.requireManualSelection(conflicting: now?.profileKey)
-                if let now { profile = .initial(for: now) }
-            }
-        } else if let now {
-            profile = store.select(now)
-        } else if wasTemporary {
-            profile = DisplayProfile(name: "")
+        case .disconnected, .unsupported:
+            if case .temporary = previous { profile = DisplayProfile(name: "") }
         }
-        refreshPreview()
-        if desired && now != nil { start(interactive: false) }
-        if now != nil && prior != now { displayChanged?() }
+    }
+
+    // MARK: - Capture lifecycle
+
+    func restore() {
+        suspended = false
+        checkDisplay()
+        if enabledPreference && !engaged { start(interactive: false) }
         statusChanged?()
     }
 
@@ -310,12 +360,12 @@ extension Live: CaptureJob {}
     }
 
     func cancelResume() {
-        guard desired else { return }
+        guard enabledPreference else { return }
         turnOff()
     }
 
     private func turnOff(message: String = "") {
-        desired = false
+        enabledPreference = false
         releaseCapture()
         notice = message
         permissionMissing = false
@@ -332,31 +382,37 @@ extension Live: CaptureJob {}
         }
         let job = makeJob(target, renderer, liveOptions)
         live = job
-        busy = true
+        capturePhase = .starting
         statusChanged?()
-        timeout = Task { [weak self, weak job] in
-            do { try await Task.sleep(nanoseconds: 8_000_000_000) } catch { return }
-            if let self, let job, self.live === job, !job.ready {
-                self.captureFailed(Failure("No frame received. Check Screen Recording access and try again."))
-            }
-        }
+        scheduleStartupTimeout(for: job)
         Task { [self, job] in
             guard self.live === job else { return }
             do {
                 try await job.start { [weak self, weak job] failure in
                     guard let self, let job, self.live === job else { return }
                     if let failure { self.captureFailed(failure); return }
-                    self.timeout?.cancel()
-                    self.timeout = nil
-                    self.desired = true
-                    self.busy = false
-                    self.running = true
-                    self.statusChanged?()
+                    self.captureReady()
                 }
             } catch {
                 if self.live === job { self.captureFailed(error) }
             }
         }
+    }
+
+    private func scheduleStartupTimeout(for job: any CaptureJob) {
+        startupTimeout = Task { [weak self, weak job] in
+            do { try await Task.sleep(nanoseconds: 8_000_000_000) } catch { return }
+            guard let self, let job, self.live === job, job.needsStartupTimeout else { return }
+            self.captureFailed(Failure("No frame received. Check Screen Recording access and try again."))
+        }
+    }
+
+    private func captureReady() {
+        startupTimeout?.cancel()
+        startupTimeout = nil
+        enabledPreference = true
+        capturePhase = .running
+        statusChanged?()
     }
 
     private func captureFailed(_ error: Error) {
@@ -379,7 +435,7 @@ extension Live: CaptureJob {}
     }
 
     private func fail(_ message: String) {
-        if !running { desired = false }
+        if !running { enabledPreference = false }
         releaseCapture()
         notice = message
     }
@@ -394,8 +450,8 @@ extension Live: CaptureJob {}
     }
 
     private func releaseCapture(displayRemoved: Bool = false) {
-        timeout?.cancel()
-        timeout = nil
+        startupTimeout?.cancel()
+        startupTimeout = nil
         let previous = live
         live = nil
         // A stop frame or delegate error can precede sleep or a mode change
@@ -403,12 +459,12 @@ extension Live: CaptureJob {}
         let reason = previous?.stop() ?? .allowResume
         // A terminal frame alone is ambiguous unless the display disappeared.
         // An explicit system stop always wins, even during a port change.
-        if desired && (reason == .userStopped || (reason == .unconfirmed && !displayRemoved)) {
-            desired = false
+        let preventsResume = reason == .userStopped || (reason == .unconfirmed && !displayRemoved)
+        if enabledPreference && preventsResume {
+            enabledPreference = false
             notice = reason == .unconfirmed ? UnconfirmedStop().localizedDescription : ""
         }
-        busy = false
-        running = false
+        capturePhase = .idle
         statusChanged?()
     }
 

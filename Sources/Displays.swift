@@ -13,8 +13,19 @@ struct Target: Equatable, Identifiable {
     var legacyConflict = false
     var width: Int { Int((frame.width * scale).rounded()) }
     var height: Int { Int((frame.height * scale).rounded()) }
-    var isLegacyPanel: Bool { vendor == 1556 && model == 802 }
+    var isLegacyPanel: Bool { Self.matchesLegacyModel(vendor: vendor, model: model) }
     var profileKey: String? { Self.key(vendor, model, serial) }
+
+    private static func matchesLegacyModel(vendor: UInt32, model: UInt32) -> Bool {
+        vendor == 1556 && model == 802
+    }
+
+    // Ignore mode changes. Compare the raw identity even when neither
+    // display supplies enough information for a persistent profile key.
+    func matchesTemporaryDisplay(_ other: Target) -> Bool {
+        id == other.id && name == other.name &&
+        vendor == other.vendor && model == other.model && serial == other.serial
+    }
 
     // Neither a connector nor a transient CGDirectDisplayID identifies a panel.
     // Some panels have no serial. A model-only key must be unique to be used.
@@ -38,7 +49,9 @@ struct Target: Equatable, Identifiable {
         var counts = [String: Int]()
         for id in ids.prefix(Int(n)) where CGDisplayIsBuiltin(id) == 0 {
             let vendor = CGDisplayVendorNumber(id), model = CGDisplayModelNumber(id)
-            if vendor == 1556 && model == 802 { counts[ProfileStore.unclaimed, default: 0] += 1 }
+            if matchesLegacyModel(vendor: vendor, model: model) {
+                counts[ProfileStore.unclaimed, default: 0] += 1
+            }
             if let key = Self.key(vendor, model, CGDisplaySerialNumber(id)) { counts[key, default: 0] += 1 }
         }
         return counts
@@ -87,6 +100,9 @@ enum PanelPreset: String, CaseIterable, Codable {
 }
 
 struct DisplayProfile: Codable, Equatable {
+    static let shiftRange = -0.35...0.35
+    static let shiftStep = 0.01
+
     var name: String
     var preset = PanelPreset.custom
     var horizontal = 0.0
@@ -96,7 +112,7 @@ struct DisplayProfile: Codable, Equatable {
     var enabled = false
 
     static func limited(_ number: Double) -> Double {
-        number.isFinite ? min(0.35, max(-0.35, number)) : 0
+        number.isFinite ? min(shiftRange.upperBound, max(shiftRange.lowerBound, number)) : 0
     }
 
     mutating func use(_ value: PanelPreset) {
@@ -139,15 +155,27 @@ final class ProfileStore {
             return
         }
         book = Book()
-        if ["enabled", "offset", "split", "reverse"].contains(where: { defaults.object(forKey: $0) != nil }) {
-            let old = defaults.object(forKey: "offset") as? Double ?? 0.14
-            let shift = abs(old) <= 0.35 ? old : 0.14
-            let reverse = defaults.object(forKey: "reverse") as? Bool ?? (shift < 0)
-            book.profiles[Self.unclaimed] = DisplayProfile(name: "TYPEC", vertical: reverse ? -abs(shift) : abs(shift),
-                reverse: reverse, split: defaults.bool(forKey: "split"), enabled: defaults.bool(forKey: "enabled"))
+        if let legacy = Self.legacyProfile(from: defaults) {
+            book.profiles[Self.unclaimed] = legacy
             book.selected = Self.unclaimed
         }
         save()
+    }
+
+    private static func legacyProfile(from defaults: UserDefaults) -> DisplayProfile? {
+        let keys = ["enabled", "offset", "split", "reverse"]
+        guard keys.contains(where: { defaults.object(forKey: $0) != nil }) else { return nil }
+        let storedShift = defaults.object(forKey: "offset") as? Double ?? 0.14
+        let shift = storedShift.isFinite && DisplayProfile.shiftRange.contains(storedShift) ? storedShift : 0.14
+        let reverse = defaults.object(forKey: "reverse") as? Bool ?? (shift < 0)
+        return DisplayProfile(name: "TYPEC", vertical: reverse ? -abs(shift) : abs(shift),
+                              reverse: reverse, split: defaults.bool(forKey: "split"),
+                              enabled: defaults.bool(forKey: "enabled"))
+    }
+
+    // Downgrades to 0.3.x must see only the original panel's preferences.
+    private func usesLegacyDefaults(_ key: String) -> Bool {
+        key == book.legacyOwner || key == Self.unclaimed
     }
 
     func select(_ display: Target) -> DisplayProfile {
@@ -168,7 +196,7 @@ final class ProfileStore {
         if let key, var prior = book.profiles[key], prior.enabled {
             prior.enabled = false
             book.profiles[key] = prior
-            if key == book.legacyOwner || key == Self.unclaimed { defaults.set(false, forKey: "enabled") }
+            if usesLegacyDefaults(key) { defaults.set(false, forKey: "enabled") }
         }
         book.selected = nil
         book.requireSelection = true
@@ -179,8 +207,7 @@ final class ProfileStore {
         guard let key = selected else { return }
         book.profiles[key] = profile
         save()
-        // Keep downgrades to 0.3.x scoped to the original panel.
-        if key == book.legacyOwner || key == Self.unclaimed {
+        if usesLegacyDefaults(key) {
             defaults.set(profile.enabled, forKey: "enabled")
             defaults.set(profile.vertical, forKey: "offset")
             defaults.set(profile.reverse, forKey: "reverse")

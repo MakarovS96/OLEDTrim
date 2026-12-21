@@ -1,11 +1,31 @@
 import SwiftUI
 
+// Use the State property wrapper explicitly. Some Command Line Tools SDKs
+// expose the @State macro without its SwiftUIMacros plugin.
+typealias ViewState<Value> = SwiftUI.State<Value>
+
 enum Palette {
     static let panel = Color.primary.opacity(0.055)
     static let background = Color(nsColor: .windowBackgroundColor)
 }
 
 extension Session {
+    var settingsScreen: NSScreen? {
+        target.flatMap { Target.screen(for: $0.id) } ?? NSScreen.main
+    }
+
+    var statusSymbol: String {
+        if paused { return "pause.circle" }
+        if busy { return "ellipsis.circle" }
+        if !running { return "circle.dotted" }
+        return split ? "circle.righthalf.filled" : "circle.inset.filled"
+    }
+
+    var shortStatus: String {
+        if busy { return "Starting…" }
+        return running ? "On" : "Off"
+    }
+
     var statusText: String {
         if waitingForDisplay { return "Waiting for display" }
         if paused { return "Correction paused" }
@@ -15,7 +35,6 @@ extension Session {
     }
 
     var toggleTitle: String {
-        if waitingForDisplay { return "Enable Correction" }
         if paused { return "Cancel Auto-Resume" }
         return engaged ? "Stop Correction" : "Enable Correction"
     }
@@ -28,10 +47,10 @@ extension Session {
 
     func displayTitle(_ screen: Target) -> String {
         let matches = displays.filter { $0.name == screen.name }
-        guard matches.count > 1, let i = matches.firstIndex(where: { $0.id == screen.id }) else {
+        guard matches.count > 1, let index = matches.firstIndex(where: { $0.id == screen.id }) else {
             return screen.name
         }
-        return "\(screen.name) (\(i + 1))"
+        return "\(screen.name) (\(index + 1))"
     }
 
     var displayDetails: String {
@@ -50,7 +69,7 @@ private struct DisplayMenu: View {
         let title = session.target.map(session.displayTitle) ?? session.displayHint
         VStack(alignment: .trailing, spacing: 4) {
             Menu(title) {
-                ForEach(session.displays, id: \.id) { screen in
+                ForEach(session.displays) { screen in
                     Button {
                         session.selectDisplay(screen.id)
                     } label: {
@@ -108,7 +127,7 @@ struct SamplePair: View {
     }
 }
 
-private struct Messages: View {
+struct SessionMessages: View {
     @ObservedObject var session: Session
 
     var body: some View {
@@ -132,23 +151,54 @@ private struct Messages: View {
     }
 }
 
-private struct ShiftControl: View {
-    let label: String
-    let icon: String
-    @Binding var value: Double
+func shiftText(_ points: Double, signZero: Bool = false) -> String {
+    let format = points == 0 && !signZero ? "%.2f pt" : "%+.2f pt"
+    return String(format: format, points)
+}
+
+struct ShiftControl: View {
+    @ObservedObject var session: Session
+    let axis: Axis
+    var compact = false
+
+    private var label: String { axis == .vertical ? "Vertical" : "Horizontal" }
+    private var icon: String { axis == .vertical ? "arrow.up.and.down" : "arrow.left.and.right" }
+    private var shift: Binding<Double> {
+        axis == .vertical ? $session.verticalShift : $session.horizontalShift
+    }
+
+    private var slider: some View {
+        Slider(value: shift, in: DisplayProfile.shiftRange, step: DisplayProfile.shiftStep)
+            .accessibilityLabel(label + " shift")
+    }
 
     var body: some View {
+        if compact {
+            HStack(spacing: 8) {
+                Image(systemName: icon).frame(width: 18).foregroundStyle(.secondary)
+                slider
+                Text(shiftText(shift.wrappedValue, signZero: true))
+                    .monospacedDigit().font(.callout).foregroundStyle(.secondary)
+                    .frame(width: 58, alignment: .trailing)
+            }
+            .disabled(session.target == nil)
+            .help(label + " shift")
+        } else {
+            fullControl
+        }
+    }
+
+    private var fullControl: some View {
         HStack(spacing: 12) {
             HStack(spacing: 6) {
                 Image(systemName: icon).foregroundStyle(.secondary).frame(width: 14)
                 Text(label)
             }.frame(width: 108, alignment: .leading)
-            Slider(value: $value, in: -0.35...0.35, step: 0.01)
-                .accessibilityLabel(label + " shift")
-            Text(String(format: value == 0 ? "%.2f pt" : "%+.2f pt", value))
-                .monospacedDigit().foregroundStyle(value == 0 ? Color.secondary : Color.blue)
+            slider
+            Text(shiftText(shift.wrappedValue))
+                .monospacedDigit().foregroundStyle(shift.wrappedValue == 0 ? Color.secondary : Color.blue)
                 .frame(width: 64, alignment: .trailing)
-            Stepper(label + " shift", value: $value, in: -0.35...0.35, step: 0.01)
+            Stepper(label + " shift", value: shift, in: DisplayProfile.shiftRange, step: DisplayProfile.shiftStep)
                 .labelsHidden().controlSize(.small)
         }
     }
@@ -185,8 +235,8 @@ private struct Tuning: View {
                 }
                 Text(hint).font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                ShiftControl(label: "Vertical", icon: "arrow.up.and.down", value: $session.verticalShift)
-                ShiftControl(label: "Horizontal", icon: "arrow.left.and.right", value: $session.horizontalShift)
+                ShiftControl(session: session, axis: .vertical)
+                ShiftControl(session: session, axis: .horizontal)
                 Divider()
                 HStack {
                     Toggle("Right half only", isOn: $session.split)
@@ -206,9 +256,14 @@ private struct Tuning: View {
 private struct CorrectionStatus: View {
     @ObservedObject var session: Session
 
+    private var indicatorColor: Color {
+        if session.paused { return .orange }
+        return session.engaged ? .blue : .secondary
+    }
+
     var body: some View {
         HStack(spacing: 10) {
-            Circle().fill(session.paused ? Color.orange : session.engaged ? Color.blue : .secondary)
+            Circle().fill(indicatorColor)
                 .frame(width: 8, height: 8)
             VStack(alignment: .leading, spacing: 4) {
                 Text(session.statusText).font(.headline)
@@ -216,9 +271,8 @@ private struct CorrectionStatus: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 4)
-            Button(session.paused ? "Cancel Auto-Resume" : session.toggleTitle) {
-                if session.paused { session.cancelResume() } else { session.toggle() }
-            }.buttonStyle(.borderedProminent).controlSize(.large)
+            Button(session.toggleTitle, action: session.paused ? session.cancelResume : session.toggle)
+                .buttonStyle(.borderedProminent).controlSize(.large)
                 .disabled(!session.canToggle && !session.paused)
         }
     }
@@ -232,18 +286,12 @@ private struct CorrectionStatus: View {
     }
 }
 
-@MainActor private func availableHeight(for target: Target?) -> CGFloat {
-    let screen = NSScreen.screens.first {
-        ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? UInt32) == target?.id
-    } ?? NSScreen.main
-    return screen?.visibleFrame.height ?? 800
-}
-
 struct Controls: View {
     @ObservedObject var session: Session
     let login: LoginItem
 
     var body: some View {
+        let availableHeight = session.settingsScreen?.visibleFrame.height ?? 800
         Group {
             if let start = session.calibrationTarget, session.target == start {
                 CalibrationWizard(session: session, target: start).id(start.id)
@@ -251,7 +299,7 @@ struct Controls: View {
                 dashboard
             }
         }
-        .frame(width: 672, height: min(646, max(380, availableHeight(for: session.target) - 56)))
+        .frame(width: 672, height: min(646, max(380, availableHeight - 56)))
         .background(Palette.background).tint(Color.blue)
     }
 
@@ -266,7 +314,7 @@ struct Controls: View {
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    Messages(session: session)
+                    SessionMessages(session: session)
                     SamplePair(original: session.original, corrected: session.preview)
                     HStack {
                         Text("Look for colored edges at your normal reading distance.")
@@ -285,191 +333,5 @@ struct Controls: View {
             Divider()
             CorrectionStatus(session: session).padding(.horizontal, 26).padding(.vertical, 16)
         }
-    }
-}
-
-// The popover supplies one continuous system material behind the controls.
-struct StatusControls: View {
-    @ObservedObject var session: Session
-    let login: LoginItem
-    let showWindow: () -> Void
-    let quit: () -> Void
-
-    private final class Sections: ObservableObject {
-        @Published var expanded = true
-        @Published var samples = false
-    }
-    @StateObject private var sections = Sections()
-
-    var body: some View {
-        let limit = max(340, availableHeight(for: nil) - 36)
-        ViewThatFits(in: .vertical) {
-            panel.fixedSize(horizontal: false, vertical: true)
-            ScrollView { panel }.frame(height: limit)
-        }
-        .frame(width: 308).frame(maxHeight: limit)
-        .fixedSize(horizontal: false, vertical: true)
-        .tint(.blue)
-        .onChange(of: session.selectedDisplayID) { _, _ in sections.expanded = true }
-    }
-
-    private var panel: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            VStack(spacing: 8) {
-                HStack {
-                    Text("OLEDTrim").font(.headline)
-                    Spacer()
-                    if session.paused {
-                        Button("Cancel Auto-Resume") { session.cancelResume() }.buttonStyle(.borderless)
-                    } else {
-                        Text(session.busy ? "Starting…" : session.running ? "On" : "Off")
-                            .font(.caption).foregroundStyle(.secondary)
-                        Toggle("Live correction", isOn: Binding(get: { session.isOn }, set: {
-                            if $0 != session.isOn { session.toggle() }
-                        })).labelsHidden().toggleStyle(.switch).controlSize(.small)
-                            .disabled(!session.canToggle)
-                            .help(session.canToggle ? session.toggleTitle : session.displayHint)
-                    }
-                }
-                shiftSlider(horizontal: false)
-                Messages(session: session)
-                Divider()
-            }.padding(.horizontal, 14).padding(.top, 12)
-            heading("Displays")
-            if session.target == nil {
-                Text(session.displayHint).font(.callout).foregroundStyle(.secondary)
-                    .padding(.horizontal, 14).padding(.bottom, 8)
-            }
-            ForEach(session.displays, id: \.id) { screen in
-                let selected = session.selectedDisplayID == screen.id
-                displayRow(screen, selected)
-                if selected && sections.expanded { options }
-            }
-            if session.target == nil {
-                LoginToggle(login: login).padding(.horizontal, 14).padding(.vertical, 7)
-            }
-            if !sections.expanded || session.target == nil || session.displays.last?.id != session.selectedDisplayID {
-                Divider().padding(.horizontal, 14).padding(.top, 5)
-            }
-            VStack(alignment: .leading, spacing: 0) {
-                action("Calibration…") {
-                    showWindow()
-                    session.calibrationTarget = session.target
-                }.disabled(session.target == nil)
-                action("OLEDTrim Settings…", showWindow)
-                action("Quit OLEDTrim", quit)
-            }.padding(.horizontal, 14).padding(.vertical, 7)
-        }
-    }
-
-    private func heading(_ title: String) -> some View {
-        Text(title).font(.system(size: 12, weight: .semibold)).foregroundStyle(.secondary)
-            .padding(.horizontal, 14).padding(.top, 9).padding(.bottom, 5)
-    }
-
-    private func action(_ title: String, _ perform: @escaping () -> Void) -> some View {
-        Button(action: perform) {
-            Text(title).frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
-                .contentShape(Rectangle())
-        }.buttonStyle(.plain)
-    }
-
-    private func displayRow(_ screen: Target, _ selected: Bool) -> some View {
-        Button {
-            if selected { sections.expanded.toggle() }
-            else { session.selectDisplay(screen.id) }
-        } label: {
-            HStack(spacing: 8) {
-                Image(systemName: "display").font(.system(size: 14))
-                    .foregroundStyle(selected ? Color.white : .secondary)
-                    .frame(width: 26, height: 26)
-                    .background(selected ? Color.blue : Color.primary.opacity(0.13), in: Circle())
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(session.displayTitle(screen)).lineLimit(1).truncationMode(.middle)
-                    if selected {
-                        Text(session.displayDetails).font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-                Spacer(minLength: 0)
-                if selected {
-                    Image(systemName: sections.expanded ? "chevron.down" : "chevron.right")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            }.frame(minHeight: 32).padding(.horizontal, 14).padding(.vertical, 3)
-                .contentShape(Rectangle())
-        }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
-    }
-
-    private var options: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            heading("Panel preset")
-            ForEach(PanelPreset.allCases, id: \.self) { preset in
-                let selected = session.preset == preset
-                Button {
-                    session.setPreset(preset)
-                } label: {
-                    HStack(spacing: 7) {
-                        Image(systemName: "checkmark").opacity(selected ? 1 : 0).frame(width: 14)
-                        Image(systemName: presetIcon(preset)).foregroundStyle(.secondary).frame(width: 16)
-                        Text(preset.title)
-                        if preset == .woled {
-                            Text("Experimental").font(.caption).foregroundStyle(.secondary)
-                        }
-                        Spacer(minLength: 0)
-                    }.frame(height: 25).padding(.horizontal, 14).contentShape(Rectangle())
-                }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
-            }
-            Divider().padding(.horizontal, 6).padding(.vertical, 7)
-            VStack(spacing: 8) {
-                shiftSlider(horizontal: true)
-                HStack {
-                    Text("Right half only")
-                    Spacer()
-                    Toggle("Right half only", isOn: $session.split)
-                        .labelsHidden().toggleStyle(.switch).controlSize(.small)
-                }
-                LoginToggle(login: login)
-                HStack {
-                    Button(sections.samples ? "Hide Preview" : "Show Preview") { sections.samples.toggle() }
-                    Spacer()
-                    Button("Reset") { session.reset() }
-                }.buttonStyle(.borderless)
-                if sections.samples {
-                    VStack(spacing: 1) {
-                        sample("A", session.original, "Original")
-                        sample("B", session.preview, "Corrected")
-                    }.clipShape(RoundedRectangle(cornerRadius: 8))
-                }
-            }.padding(.horizontal, 14).padding(.bottom, 11)
-        }.background(Color.primary.opacity(0.09))
-    }
-
-    private func presetIcon(_ preset: PanelPreset) -> String {
-        switch preset {
-        case .qdOLED: return "arrow.up.and.down"
-        case .woled: return "arrow.left.and.right"
-        case .rgb: return "circle"
-        case .custom: return "slider.horizontal.3"
-        }
-    }
-
-    private func shiftSlider(horizontal: Bool) -> some View {
-        let value = horizontal ? $session.horizontalShift : $session.verticalShift
-        let label = horizontal ? "Horizontal shift" : "Vertical shift"
-        return HStack(spacing: 8) {
-            Image(systemName: horizontal ? "arrow.left.and.right" : "arrow.up.and.down")
-                .frame(width: 18).foregroundStyle(.secondary)
-            Slider(value: value, in: -0.35...0.35, step: 0.01).accessibilityLabel(label)
-            Text(String(format: "%+.2f pt", value.wrappedValue)).monospacedDigit()
-                .font(.callout).foregroundStyle(.secondary).frame(width: 58, alignment: .trailing)
-        }.disabled(session.target == nil).help(label)
-    }
-
-    private func sample(_ title: String, _ image: NSImage, _ label: String) -> some View {
-        HStack(spacing: 0) {
-            Text(title).fontWeight(.medium).foregroundStyle(.white).frame(width: 24)
-            Image(nsImage: image).interpolation(.none)
-                .frame(width: 256, height: 62, alignment: .topLeading).clipped()
-        }.background(Color(white: 0.055)).accessibilityLabel(label)
     }
 }

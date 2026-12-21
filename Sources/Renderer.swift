@@ -108,10 +108,10 @@ final class CaptureTextures {
 final class Renderer: @unchecked Sendable {
     let device: MTLDevice
     let queue: MTLCommandQueue
-    let pipeline: MTLRenderPipelineState
+    private let renderPipeline: MTLRenderPipelineState
     private let writePipeline: MTLComputePipelineState
     private let motionPipeline: MTLComputePipelineState
-    private let borderPipeline: MTLComputePipelineState
+    private let expandMotionPipeline: MTLComputePipelineState
     static let format: MTLPixelFormat = .bgra8Unorm_srgb
     static let space = CGColorSpace(name: CGColorSpace.displayP3)!
 
@@ -122,17 +122,34 @@ final class Renderer: @unchecked Sendable {
         device = gpu
         queue = commands
         let lib = try gpu.makeLibrary(source: String(contentsOf: url, encoding: .utf8), options: nil)
-        guard let detect = lib.makeFunction(name: "detectMotion") else { throw Failure("The detectMotion shader is missing.") }
-        motionPipeline = try gpu.makeComputePipelineState(function: detect)
-        guard let expand = lib.makeFunction(name: "expandMotion") else { throw Failure("The expandMotion shader is missing.") }
-        borderPipeline = try gpu.makeComputePipelineState(function: expand)
-        guard let write = lib.makeFunction(name: "writeTrim") else { throw Failure("The writeTrim shader is missing.") }
-        writePipeline = try gpu.makeComputePipelineState(function: write)
+        func makeComputePipeline(_ name: String) throws -> MTLComputePipelineState {
+            guard let function = lib.makeFunction(name: name) else {
+                throw Failure("The \(name) shader is missing.")
+            }
+            return try gpu.makeComputePipelineState(function: function)
+        }
+        motionPipeline = try makeComputePipeline("detectMotion")
+        expandMotionPipeline = try makeComputePipeline("expandMotion")
+        writePipeline = try makeComputePipeline("writeTrim")
+
         let spec = MTLRenderPipelineDescriptor()
         spec.vertexFunction = lib.makeFunction(name: "cover")
         spec.fragmentFunction = lib.makeFunction(name: "trim")
         spec.colorAttachments[0].pixelFormat = Self.format
-        pipeline = try gpu.makeRenderPipelineState(descriptor: spec)
+        renderPipeline = try gpu.makeRenderPipelineState(descriptor: spec)
+    }
+
+    @MainActor func makeOverlayLayer() -> CAMetalLayer {
+        let layer = CAMetalLayer()
+        layer.device = device
+        layer.maximumDrawableCount = 2
+        layer.framebufferOnly = false
+        layer.allowsNextDrawableTimeout = true
+        layer.pixelFormat = Self.format
+        layer.isOpaque = false
+        layer.colorspace = Self.space
+        layer.presentsWithTransaction = false
+        return layer
     }
 
     func draw(_ source: MTLTexture, to dest: MTLTexture, _ options: Options,
@@ -142,8 +159,8 @@ final class Renderer: @unchecked Sendable {
               let command = queue.makeCommandBuffer()
         else { throw Failure("The frame size differs from the display size, or Metal is unavailable.") }
         var params = options
-        try motion?.encode(command, motionPipeline, borderPipeline, source: source, previous: previous,
-                           nowMS: nowMS, params: &params)
+        try motion?.encode(command, motionPipeline, expandMotionPipeline,
+                           source: source, previous: previous, nowMS: nowMS, params: &params)
         // Both the live layer and preview can be written directly. Avoid
         // starting a graphics render pass even for a small calibration image.
         let usage = dest.usage
@@ -174,7 +191,7 @@ final class Renderer: @unchecked Sendable {
         pass.colorAttachments[0].storeAction = .store
         guard let encoder = command.makeRenderCommandEncoder(descriptor: pass)
         else { throw Failure("Metal could not create the correction overlay.") }
-        encoder.setRenderPipelineState(pipeline)
+        encoder.setRenderPipelineState(renderPipeline)
         encoder.setFragmentTexture(source, index: 0)
         encoder.setFragmentBytes(&params, length: MemoryLayout<Options>.stride, index: 0)
         if let motion {
