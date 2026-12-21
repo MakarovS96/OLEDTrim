@@ -8,7 +8,8 @@ import SwiftUI
     let shortcuts = NSMenu()
     private var resumeTask: Task<Void, Never>?
     private var quitting = false
-    private let switchItem = NSMenuItem(title: "Включить на TYPEC", action: #selector(toggle), keyEquivalent: "")
+    private let switchItem = NSMenuItem(title: "Enable Correction", action: #selector(toggle), keyEquivalent: "")
+    private let cancelItem = NSMenuItem(title: "Cancel Auto-Resume", action: #selector(cancelResume), keyEquivalent: "")
     private var session: Session!
     private let login = LoginItem()
     private var watch: Timer?
@@ -17,7 +18,7 @@ import SwiftUI
         let fromLogin = LoginItem.isLoginLaunch(NSAppleEventManager.shared().currentAppleEvent)
         do { session = try Session(Renderer()) }
         catch {
-            UserDefaults.standard.set(false, forKey: "enabled")
+            ProfileStore(.standard).disableAfterStartupFailure()
             NSAlert(error: error).runModal()
             NSApp.terminate(nil)
             return
@@ -30,20 +31,20 @@ import SwiftUI
         window.isReleasedWhenClosed = false
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
-        window.appearance = NSAppearance(named: .darkAqua)
-        window.backgroundColor = NSColor(white: 0.087, alpha: 1)
+        window.backgroundColor = .windowBackgroundColor
         window.contentView = view
-        window.level = .floating
+        // Let AppKit hide settings on focus loss without closing the wizard.
+        window.hidesOnDeactivate = true
         window.collectionBehavior = [.fullScreenAuxiliary, .moveToActiveSpace]
         window.setContentSize(view.fittingSize)
         let menu = NSMenu()
         let item = menu.addItem(withTitle: "OLEDTrim", action: nil, keyEquivalent: "")
         let appMenu = NSMenu()
         item.submenu = appMenu
-        appMenu.addItem(withTitle: "Показать OLEDTrim", action: #selector(show), keyEquivalent: "0").target = self
-        appMenu.addItem(withTitle: "Закрыть окно", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        appMenu.addItem(withTitle: "Show OLEDTrim", action: #selector(show), keyEquivalent: "0").target = self
+        appMenu.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "Завершить OLEDTrim", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenu.addItem(withTitle: "Quit OLEDTrim", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         NSApp.mainMenu = menu
         status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         let content = StatusControls(session: session, login: login,
@@ -54,13 +55,14 @@ import SwiftUI
         popover.contentViewController = controller
         popover.behavior = .transient
         popover.animates = false
-        popover.appearance = NSAppearance(named: .darkAqua)
         shortcuts.autoenablesItems = false
-        shortcuts.addItem(withTitle: "Показать OLEDTrim", action: #selector(show), keyEquivalent: "").target = self
+        shortcuts.addItem(withTitle: "Show OLEDTrim", action: #selector(show), keyEquivalent: "").target = self
         switchItem.target = self
         shortcuts.addItem(switchItem)
+        cancelItem.target = self
+        shortcuts.addItem(cancelItem)
         shortcuts.addItem(.separator())
-        shortcuts.addItem(withTitle: "Завершить OLEDTrim", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        shortcuts.addItem(withTitle: "Quit OLEDTrim", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         // Keeping status.menu set would take over both mouse buttons.
         if let button = status.button {
             button.target = self
@@ -69,6 +71,10 @@ import SwiftUI
             button.setAccessibilityLabel("OLEDTrim")
         }
         session.statusChanged = { [weak self] in self?.syncStatus() }
+        session.displayChanged = { [weak self] in
+            guard let self, self.window.isVisible else { return }
+            self.positionWindow()
+        }
         syncStatus()
         DistributedNotificationCenter.default().addObserver(
             self, selector: #selector(reopenRequested(_:)), name: SingleInstance.reopen, object: nil)
@@ -86,7 +92,7 @@ import SwiftUI
         }
         if fromLogin {
             // Login can precede enumeration of a USB-C screen. Use the same
-            // grace period as waking from sleep before resetting the filter.
+            // grace period as waking from sleep before checking the display.
             session.suspend()
             resume()
         } else {
@@ -118,6 +124,7 @@ import SwiftUI
 
     func windowWillClose(_ notification: Notification) {
         guard notification.object as? NSWindow === window, !quitting else { return }
+        session.calibrationTarget = nil
         DispatchQueue.main.async { [weak self] in
             guard let self, !self.quitting, !self.window.isVisible else { return }
             NSApp.setActivationPolicy(.accessory)
@@ -130,27 +137,38 @@ import SwiftUI
         popover.close()
         if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
         if window.isMiniaturized { window.deminiaturize(nil) }
-        if let screen = Target.locate()?.1 ?? NSScreen.main {
-            let r = screen.visibleFrame
-            window.setFrameOrigin(NSPoint(x: (r.midX-window.frame.width/2).rounded(),
-                                          y: (r.midY-window.frame.height/2).rounded()))
-        }
+        positionWindow()
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
     }
 
-    func syncStatus() {
-        switchItem.title = session.paused ? "Отменить возобновление коррекции" :
-            (session.engaged ? "Остановить коррекцию" : "Включить на TYPEC")
-        switchItem.isEnabled = session.canToggle
-        let symbol = session.paused ? "pause.circle" : session.busy ? "ellipsis.circle" :
-            (session.running ? (session.split ? "circle.righthalf.filled" : "circle.inset.filled") : "circle.dotted")
-        let detail = session.paused ? "Коррекция приостановлена" : session.busy ? "Запуск…" :
-            (session.running ? (session.split ? "Правая половина TYPEC" : "Весь TYPEC") : "Выкл.")
-        status.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "OLEDTrim")
-        status.button?.toolTip = "OLEDTrim · " + detail
+    private func positionWindow() {
+        if let screen = session.target.flatMap({ Target.screen(for: $0.id) }) ?? NSScreen.main {
+            let r = screen.visibleFrame
+            window.setFrameOrigin(NSPoint(x: (r.midX-window.frame.width/2).rounded(),
+                                          y: (r.midY-window.frame.height/2).rounded()))
+        }
     }
 
+    func syncStatus() {
+        // Capture excludes our own windows. Keep settings above Glass only
+        // while starting or running so it cannot paint over the preview.
+        let level: NSWindow.Level = session.engaged ? .floating : .normal
+        if window.level != level { window.level = level }
+        switchItem.title = session.waitingForDisplay ? "Enable Correction" : session.toggleTitle
+        switchItem.isEnabled = session.canToggle
+        cancelItem.isHidden = !session.waitingForDisplay
+        let symbol = session.paused ? "pause.circle" : session.busy ? "ellipsis.circle" :
+            (session.running ? (session.split ? "circle.righthalf.filled" : "circle.inset.filled") : "circle.dotted")
+        let detail = session.running && session.split ? "Right half only" : session.statusText
+        let name = session.selectedDisplayName.map { " · " + $0 } ?? ""
+        status.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "OLEDTrim")
+        status.button?.toolTip = "OLEDTrim" + name + " · " + detail
+    }
+
+    @objc func cancelResume() {
+        session.cancelResume()
+    }
     @objc func toggle() {
         session.toggle()
         if session.permissionMissing { show() }
@@ -168,7 +186,7 @@ import SwiftUI
         resumeTask = Task { [weak self] in
             // Allow a USB-C monitor time to reappear after wake.
             for _ in 0..<20 {
-                if Target.isConnected() { break }
+                if !Target.available().isEmpty { break }
                 do { try await Task.sleep(nanoseconds: 250_000_000) } catch { return }
             }
             guard !Task.isCancelled, let self, !self.quitting else { return }

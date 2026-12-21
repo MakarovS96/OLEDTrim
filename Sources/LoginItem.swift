@@ -48,12 +48,12 @@ extension SMAppService: LoginItemService {}
             else { try service.unregister() }
             refresh()
             if value != (enabled || needsApproval) {
-                message = "macOS не подтвердила изменение автозапуска."
+                message = "macOS did not confirm the login item change."
             }
         } catch {
             refresh()
             if enabled != value || needsApproval {
-                message = "Не удалось изменить автозапуск. " + error.localizedDescription
+                message = "Could not update the login item. " + error.localizedDescription
             }
         }
     }
@@ -73,22 +73,22 @@ struct LoginToggle: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack {
-                Text("Запускать при входе в macOS")
+                Text("Open at Login")
                 Spacer()
-                Toggle("Запускать при входе в macOS", isOn: Binding(
+                Toggle("Open at Login", isOn: Binding(
                     get: { login.enabled },
                     set: { login.setEnabled($0) }
                 )).labelsHidden().toggleStyle(.switch).controlSize(.small)
-                    .accessibilityLabel("Запускать при входе в macOS")
-            }.help("Запускать OLEDTrim в строке меню без открытия окна")
+                    .accessibilityLabel("Open at Login")
+            }.help("Start OLEDTrim in the menu bar with the calibration window closed")
             if login.needsApproval || !login.message.isEmpty {
-                Text(login.message.isEmpty ? "Для запуска нужно разрешение macOS." : login.message)
+                Text(login.message.isEmpty ? "Approve OLEDTrim in Login Items to open it at login." : login.message)
                     .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                     .lineLimit(3)
                 VStack(alignment: .leading, spacing: 5) {
-                    Button("Открыть объекты входа") { login.manage() }
+                    Button("Open Login Items") { login.manage() }
                     if login.needsApproval {
-                        Button("Отменить регистрацию") { login.setEnabled(false) }
+                        Button("Remove Login Item") { login.setEnabled(false) }
                     }
                 }.font(.caption).buttonStyle(.borderless)
             }

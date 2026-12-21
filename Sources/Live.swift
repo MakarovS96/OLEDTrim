@@ -4,55 +4,19 @@ import CoreMedia
 import QuartzCore
 import Metal
 
-struct Target: Equatable {
-    let id: CGDirectDisplayID
-    let frame: CGRect
-    let scale: CGFloat
-    let refresh: Int
-    var width: Int { Int(frame.width * scale) }
-    var height: Int { Int(frame.height * scale) }
-
-    static func matches(builtin: Bool, mirrored: Bool, vendor: UInt32, model: UInt32) -> Bool {
-        !builtin && !mirrored && vendor == 1556 && model == 802
-    }
-
-    // A resolution/rotation change can temporarily make the panel unsuitable
-    // for capture. It is still connected, so keep the user's preference.
-    static func isConnected() -> Bool {
-        var ids = [CGDirectDisplayID](repeating: 0, count: 32)
-        var n: UInt32 = 0
-        guard CGGetOnlineDisplayList(UInt32(ids.count), &ids, &n) == .success else { return true }
-        return ids.prefix(Int(n)).contains { id in
-            matches(builtin: CGDisplayIsBuiltin(id) != 0, mirrored: false,
-                    vendor: CGDisplayVendorNumber(id), model: CGDisplayModelNumber(id))
-        }
-    }
-
-    @MainActor static func locate() -> (Target, NSScreen)? {
-        let candidates = NSScreen.screens.compactMap { s -> (Target,NSScreen)? in
-            guard let id = s.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? UInt32,
-                  matches(builtin: CGDisplayIsBuiltin(id) != 0, mirrored: CGDisplayIsInMirrorSet(id) != 0,
-                          vendor: CGDisplayVendorNumber(id), model: CGDisplayModelNumber(id)),
-                  CGDisplayIsActive(id) != 0, CGDisplayRotation(id) == 0,
-                  s.frame.size == CGSize(width: 2048, height: 1280),
-                  let mode = CGDisplayCopyDisplayMode(id),
-                  mode.pixelWidth == Int(s.frame.width * s.backingScaleFactor),
-                  mode.pixelHeight == Int(s.frame.height * s.backingScaleFactor)
-            else { return nil }
-            return (Target(id: id, frame: s.frame, scale: s.backingScaleFactor,
-                           refresh: min(120, max(1, s.maximumFramesPerSecond))), s)
-        }
-        return candidates.count == 1 ? candidates.first : nil
-    }
-}
-
-final class Glass: NSPanel {
+final class Glass: NSPanel, NSWindowDelegate {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
+    weak var feed: Feed?
+
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        feed?.setVisible(occlusionState.contains(.visible))
+    }
 
     init(_ target: Target, layer: CAMetalLayer) {
         super.init(contentRect: target.frame, styleMask: [.borderless, .nonactivatingPanel],
-                   backing: .buffered, defer: false)
+                   backing: .buffered, defer: true)
+        delegate = self
         isReleasedWhenClosed = false
         isOpaque = false
         hasShadow = false
@@ -63,16 +27,34 @@ final class Glass: NSPanel {
         isMovable = false
         animationBehavior = .none
         level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue - 1)
-        collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
-        setFrame(target.frame, display: false)
+        // Screen-space corrections cannot follow windows into Mission Control.
+        collectionBehavior = [.canJoinAllSpaces, .transient, .fullScreenAuxiliary, .ignoresCycle]
+        // Host the Metal layer before the panel gets its first backing.
         let view = NSView(frame: NSRect(origin: .zero, size: target.frame.size))
         layer.frame = view.bounds
         view.layer = layer
         view.wantsLayer = true
         contentView = view
+        setFrame(target.frame, display: false)
         layer.contentsScale = target.scale
         layer.drawableSize = CGSize(width: target.width, height: target.height)
     }
+}
+
+// A hide/show cycle invalidates callbacks even if both notifications arrive
+// before the capture queue finishes waiting for a drawable.
+struct OverlayVisibility {
+    private var visible = true
+    private(set) var generation: UInt64 = 0
+
+    mutating func change(to value: Bool) -> UInt64? {
+        guard visible != value else { return nil }
+        visible = value
+        generation &+= 1
+        return generation
+    }
+
+    func permits(_ stamp: UInt64) -> Bool { visible && generation == stamp }
 }
 
 // A new source frame or a slider adjustment supersedes any delayed redraws.
@@ -105,7 +87,7 @@ struct PresentationRetry {
 // A terminal frame alone cannot tell us whether the user clicked Stop Sharing.
 struct UnconfirmedStop: LocalizedError {
     var errorDescription: String? {
-        "Причина остановки захвата неизвестна. Чтобы продолжить, включи коррекцию вручную."
+        "Screen capture stopped for an unknown reason. Turn correction on manually to resume."
     }
 }
 
@@ -126,28 +108,43 @@ enum StopDisposition {
 }
 
 // The stream calls into a serial queue. Hold one source for changing the slider
-// on a static desktop. Keep at most two frames in flight on the GPU.
+// on a static desktop. One command may run while the newest frame waits.
 final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
-    let work = DispatchQueue(label: "OLEDTrim.frames", qos: .userInteractive)
+    let work = DispatchQueue(label: "OLEDTrim.frames", qos: .userInteractive, autoreleaseFrequency: .workItem)
     private let renderer: Renderer
     private let surface: CAMetalLayer
     private let target: Target
+    private typealias Input = (frame: CVPixelBuffer, holder: CVMetalTexture, texture: MTLTexture)
+
+    // A command can outlive the feed. Only its completion handler accesses
+    // this lease, so inputs can return to capture even if work is busy.
+    private final class InputLease: @unchecked Sendable {
+        private var retained: (Input, Input?, CaptureTextures)?
+        init(_ current: Input, _ prior: Input?, _ textures: CaptureTextures) {
+            retained = (current, prior, textures)
+        }
+        func release() { retained = nil }
+    }
+
     // Accessed only on work. The feed can disappear before the last GPU
     // completion, so no balancing signal is required after teardown.
-    private var inFlight = 0
+    private var inFlight = false
     private var last: CVPixelBuffer?
     // Compare against the last frame submitted, even when capture outruns Metal.
-    private var previous: CVPixelBuffer?
+    private var previous: Input?
+    private var textures: CaptureTextures?
     private var motion: MotionMask?
     private var settleDeadline: DispatchTime?
     private var options: Options
     private var stopped = false
     private var pending = false
     private var presentation = PresentationRetry()
+    private var generation: UInt64 = 0
     private let event: (Error?) -> Void
     // The delegate, frame queue and main actor can observe termination in
     // different orders. Never wait on the frame queue during main-thread teardown.
     private let stopLock = NSLock()
+    private var visibility = OverlayVisibility()
     private var disposition: StopDisposition = .allowResume
     private var finished = false
 
@@ -168,19 +165,44 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
+    func setVisible(_ value: Bool) {
+        guard let stamp = stopLock.withLock({ visibility.change(to: value) }) else { return }
+        work.async { [weak self] in
+            guard let self, !self.stopped else { return }
+            self.generation = stamp
+            self.presentation.invalidate()
+            self.settleDeadline = nil
+            self.previous = nil
+            self.motion = nil
+            self.pending = false
+            // With no previous image the first pass is transparent. Even a
+            // static desktop then gets the normal 250 ms settling redraw.
+            if value { self.paint() }
+        }
+    }
+
+    private func canDraw(_ stamp: UInt64) -> Bool {
+        stopLock.withLock { !finished && visibility.permits(stamp) }
+    }
+
     @discardableResult
     func end() -> StopDisposition {
         let result = stopLock.withLock {
             finished = true
             return disposition
         }
-        work.async {
-            self.stopped = true
-            self.last = nil
-            self.previous = nil
-            self.settleDeadline = nil
-        }
+        work.async { self.releaseFrames() }
         return result
+    }
+
+    private func releaseFrames() {
+        dispatchPrecondition(condition: .onQueue(work))
+        stopped = true
+        last = nil
+        previous = nil
+        textures = nil
+        motion = nil
+        settleDeadline = nil
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
@@ -196,8 +218,7 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
         stopLock.withLock {
             if !finished { disposition = .unconfirmed }
         }
-        stopped = true
-        last = nil
+        releaseFrames()
         work.asyncAfter(deadline: .now() + .milliseconds(500)) { [weak self] in
             self?.stoppedWithError(UnconfirmedStop())
         }
@@ -212,12 +233,7 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
             return true
         }
         guard report else { return }
-        work.async { [weak self] in
-            self?.stopped = true
-            self?.last = nil
-            self?.previous = nil
-            self?.settleDeadline = nil
-        }
+        work.async { [weak self] in self?.releaseFrames() }
         event(error)
     }
 
@@ -230,8 +246,8 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
         if status == .idle || (status == .started && sample.imageBuffer == nil) { return }
         if status == .stopped { stoppedFrame(); return }
         guard status == .complete || status == .started, let frame = sample.imageBuffer else {
-            stopped = true
-            event(Failure("Захват приостановлен системой."))
+            releaseFrames()
+            event(Failure("macOS paused screen capture."))
             return
         }
         receive(frame)
@@ -241,7 +257,7 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
         dispatchPrecondition(condition: .onQueue(work))
         guard !stopped else { return }
         guard CVPixelBufferGetWidth(frame) == target.width, CVPixelBufferGetHeight(frame) == target.height
-        else { event(Failure("Размер экрана изменился.")); return }
+        else { releaseFrames(); event(Failure("The display size changed.")); return }
         last = frame
         presentation.invalidate()
         paint(submit: submit)
@@ -250,44 +266,57 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
     // Capture can go idle as soon as a video pauses. Keep just one timer
     // pending, and redraw once after the last change even without an idle frame.
     private func scheduleSettle(_ deadline: DispatchTime) {
+        let stamp = generation
         work.asyncAfter(deadline: deadline) { [weak self] in
-            guard let self, !self.stopped, let latest = self.settleDeadline else { return }
+            guard let self, !self.stopped, self.canDraw(stamp), let latest = self.settleDeadline else { return }
             if latest > .now() {
                 self.scheduleSettle(latest)
                 return
             }
             self.settleDeadline = nil
+            self.presentation.invalidate()
             self.paint()
         }
     }
 
     private func paint(submit: (MTLCommandBuffer) -> Void = { $0.commit() }) {
         dispatchPrecondition(condition: .onQueue(work))
-        guard !stopped, let buffer = last else { return }
-        guard inFlight < 2 else { pending = true; return }
+        let stamp = generation
+        guard !stopped, let buffer = last, canDraw(stamp) else { return }
+        guard !inFlight else { pending = true; return }
         pending = false
         do {
-            let (holder, texture) = try renderer.wrap(buffer)
+            let cache = try textures ?? CaptureTextures(renderer.device)
+            textures = cache
+            let prior = previous
+            let current: Input
+            if let prior, prior.frame === buffer {
+                current = prior
+            } else {
+                let (holder, texture) = try cache.wrap(buffer)
+                current = (buffer, holder, texture)
+            }
             if motion == nil {
                 motion = try MotionMask(renderer.device, width: target.width, height: target.height)
             }
-            let prior = previous
-            let old = try prior.map { try renderer.wrap($0) }
-            guard let drawable = surface.nextDrawable() else { throw Failure("Слой Metal недоступен.") }
-            let cmd = try renderer.draw(texture, to: drawable.texture, options,
-                                        motion: motion, previous: old?.1)
-            if prior !== buffer {
-                previous = buffer
+            guard let drawable = surface.nextDrawable() else { throw Failure("The Metal layer is unavailable.") }
+            guard canDraw(stamp) else { return }
+            let cmd = try renderer.draw(current.texture, to: drawable.texture, options,
+                                        motion: motion, previous: prior?.texture)
+            if prior?.frame !== buffer {
+                previous = current
                 let deadline = DispatchTime.now() + .milliseconds(Int(MotionMask.holdMS))
                 if settleDeadline == nil { scheduleSettle(deadline) }
                 settleDeadline = deadline
             }
-            cmd.addCompletedHandler { [weak self, holder, buffer, prior, old] result in
-                withExtendedLifetime((holder, buffer, prior, old)) {}
+            let lease = InputLease(current, prior, cache)
+            cmd.addCompletedHandler { [weak self] result in
+                lease.release()
+                let error = result.error
                 self?.work.async { [weak self] in
                     guard let self, !self.stopped else { return }
-                    self.inFlight -= 1
-                    if let error = result.error { self.event(error); return }
+                    self.inFlight = false
+                    if let error, self.canDraw(stamp) { self.releaseFrames(); self.event(error); return }
                     if self.pending { self.paint() }
                 }
             }
@@ -296,23 +325,25 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
             drawable.addPresentedHandler { [weak self] shown in
                 let didShow = shown.presentedTime > 0
                 self?.work.async { [weak self] in
-                    guard let self, !self.stopped else { return }
+                    guard let self, !self.stopped, self.canDraw(stamp) else { return }
                     switch self.presentation.presented(revision, didShow: didShow) {
                     case .ready: self.event(nil)
                     case .ignore: break
                     case .retry:
                         self.work.asyncAfter(deadline: .now() + .milliseconds(40)) { [weak self] in
-                            guard let self, !self.stopped, self.presentation.shouldRetry(revision) else { return }
+                            guard let self, !self.stopped, self.canDraw(stamp),
+                                  self.presentation.shouldRetry(revision) else { return }
                             self.paint()
                         }
                     }
                 }
             }
             cmd.present(drawable)
-            inFlight += 1
+            inFlight = true
             submit(cmd)
         } catch {
-            stopped = true
+            guard canDraw(stamp) else { return }
+            releaseFrames()
             event(error)
         }
     }
@@ -342,10 +373,10 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
     func start(_ callback: @escaping @MainActor (Error?) -> Void) async throws {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
         guard !ended else { return }
-        guard Target.locate()?.0 == target,
+        guard Target.available().contains(target),
               let screen = content.displays.first(where: { $0.displayID == target.id }),
               let own = content.applications.first(where: { $0.processID == getpid() })
-        else { throw Failure("Не удалось безопасно исключить OLEDTrim из захвата TYPEC.") }
+        else { throw Failure("Could not capture the selected display while excluding OLEDTrim.") }
         // Exclude our process, including any overlay created AFTER this point.
         let filter = SCContentFilter(display: screen, excludingApplications: [own], exceptingWindows: [])
         filter.includeMenuBar = true
@@ -353,33 +384,37 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
         config.width = target.width
         config.height = target.height
         config.captureResolution = .best
-        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(target.refresh))
-        config.queueDepth = 5
+        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(min(120, target.refresh)))
+        // Reserve one free slot at 120 Hz while the GPU reads an input pair
+        // and the newest pending frame waits for completion.
+        config.queueDepth = 4
         config.showsCursor = false
         config.capturesAudio = false
         config.pixelFormat = kCVPixelFormatType_32BGRA
         config.colorSpaceName = CGColorSpace.displayP3
         let layer = CAMetalLayer()
         layer.device = renderer.device
+        layer.maximumDrawableCount = 2
+        layer.framebufferOnly = false
+        layer.allowsNextDrawableTimeout = true
         layer.pixelFormat = Renderer.format
         layer.isOpaque = false
         layer.colorspace = Renderer.space
         layer.presentsWithTransaction = false
-        layer.drawableSize = CGSize(width: target.width, height: target.height)
         let panel = Glass(target, layer: layer)
-        guard panel.frame == target.frame else { throw Failure("Область экрана изменилась.") }
+        guard panel.frame == target.frame else { throw Failure("The display bounds changed.") }
         glass = panel
-        panel.orderFrontRegardless()
-        panel.displayIfNeeded()
         let sink = Feed(renderer, layer, target, options) { [weak self] error in
             DispatchQueue.main.async {
                 guard let self, !self.ended else { return }
                 if let error { callback(error); return }
-                guard Target.locate()?.0 == self.target else { callback(Failure("TYPEC отключён.")); return }
+                guard Target.available().contains(self.target) else { callback(Failure("The selected display changed.")); return }
                 self.ready = true
                 callback(nil)
             }
         }
+        panel.feed = sink
+        panel.orderFrontRegardless()
         let stream = SCStream(filter: filter, configuration: config, delegate: sink)
         try stream.addStreamOutput(sink, type: .screen, sampleHandlerQueue: sink.work)
         self.feed = sink
@@ -391,6 +426,7 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
     func stop() -> StopDisposition {
         ended = true
         let disposition = feed?.end() ?? .allowResume
+        glass?.feed = nil
         glass?.orderOut(nil)
         glass?.close()
         glass = nil

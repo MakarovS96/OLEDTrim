@@ -16,6 +16,8 @@ struct Options {
     var tileSize: UInt32 = 0
     var holdMS: UInt32 = 0
     var elapsedMS: UInt32 = 0
+    var horizontal: Float = 0
+    var repeated: UInt32 = 0
 }
 
 // Each live feed owns a small GPU countdown per tile. No CPU readback.
@@ -25,6 +27,7 @@ final class MotionMask {
     static let tileSize = 32
     let groups: MTLSize
     let remaining: MTLBuffer
+    let excluded: MTLBuffer
     private var lastMS: UInt64?
 
     init(_ device: MTLDevice, width: Int, height: Int) throws {
@@ -32,19 +35,22 @@ final class MotionMask {
         let columns = (width + side - 1) / side, rows = (height + side - 1) / side
         groups = MTLSize(width: columns, height: rows, depth: 1)
         guard let buffer = device.makeBuffer(length: columns * rows * MemoryLayout<UInt32>.stride,
-                                             options: .storageModePrivate)
-        else { throw Failure("Не удалось создать маску движения.") }
+                                             options: .storageModePrivate),
+              let mask = device.makeBuffer(length: columns * rows, options: .storageModePrivate)
+        else { throw Failure("Could not create the motion mask.") }
         remaining = buffer
+        excluded = mask
     }
 
-    func encode(_ cmd: MTLCommandBuffer, _ pipeline: MTLComputePipelineState,
+    func encode(_ cmd: MTLCommandBuffer, _ pipeline: MTLComputePipelineState, _ expand: MTLComputePipelineState,
                 source: MTLTexture, previous: MTLTexture?, nowMS: UInt64,
                 params: inout Options) throws {
         guard let encoder = cmd.makeComputeCommandEncoder() else {
-            throw Failure("Metal не смог проверить движение.")
+            throw Failure("Metal could not check for motion.")
         }
         params.tileSize = UInt32(Self.tileSize)
         params.holdMS = Self.holdMS
+        params.repeated = source === previous ? 1 : 0
         // No previous image means no tile is known to be stationary yet.
         if let lastMS, previous != nil, nowMS >= lastMS {
             params.elapsedMS = UInt32(min(nowMS - lastMS, UInt64(Self.holdMS)))
@@ -59,70 +65,120 @@ final class MotionMask {
         encoder.setBuffer(remaining, offset: 0, index: 1)
         encoder.dispatchThreadgroups(groups, threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
         encoder.endEncoding()
+
+        // One neighborhood lookup per tile instead of one per output pixel.
+        guard let border = cmd.makeComputeCommandEncoder() else { throw Failure("Could not expand the motion mask.") }
+        var grid = SIMD2<UInt32>(UInt32(groups.width), UInt32(groups.height))
+        border.setComputePipelineState(expand)
+        border.setBytes(&grid, length: MemoryLayout<SIMD2<UInt32>>.stride, index: 0)
+        border.setBuffer(remaining, offset: 0, index: 1)
+        border.setBuffer(excluded, offset: 0, index: 2)
+        border.dispatchThreadgroups(MTLSize(width: (groups.width+7)/8, height: (groups.height+7)/8, depth: 1),
+                                    threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1))
+        border.endEncoding()
+    }
+}
+
+// One cache per capture stream. The final GPU completion may outlive the feed,
+// but it can only flush its own mappings, never those of a replacement stream.
+final class CaptureTextures {
+    private let cache: CVMetalTextureCache
+
+    init(_ gpu: MTLDevice) throws {
+        var textures: CVMetalTextureCache?
+        guard CVMetalTextureCacheCreate(nil, nil, gpu, nil, &textures) == kCVReturnSuccess,
+              let textures else { throw Failure("Could not create the Metal texture cache.") }
+        cache = textures
+    }
+
+    deinit { CVMetalTextureCacheFlush(cache, 0) }
+
+    func wrap(_ buffer: CVPixelBuffer) throws -> (CVMetalTexture, MTLTexture) {
+        var cv: CVMetalTexture?
+        let status = CVMetalTextureCacheCreateTextureFromImage(nil, cache, buffer, nil,
+            Renderer.format, CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer), 0, &cv)
+        guard status == kCVReturnSuccess, let cv, let texture = CVMetalTextureGetTexture(cv)
+        else { throw Failure("Could not access the screen texture (\(status)).") }
+        return (cv, texture)
     }
 }
 
 // The capture and preview queues share immutable Metal resources and a
 // thread-safe command queue. Each draw creates its own buffers and encoder.
-// Only the capture path uses the Core Video texture cache.
 final class Renderer: @unchecked Sendable {
     let device: MTLDevice
     let queue: MTLCommandQueue
     let pipeline: MTLRenderPipelineState
+    private let writePipeline: MTLComputePipelineState
     private let motionPipeline: MTLComputePipelineState
+    private let borderPipeline: MTLComputePipelineState
     static let format: MTLPixelFormat = .bgra8Unorm_srgb
     static let space = CGColorSpace(name: CGColorSpace.displayP3)!
-    let cache: CVMetalTextureCache
 
     init() throws {
         guard let gpu = MTLCreateSystemDefaultDevice(), let commands = gpu.makeCommandQueue(),
               let url = Bundle.main.url(forResource: "Trim", withExtension: "metal")
-        else { throw Failure("Metal или файл Trim.metal недоступен.") }
+        else { throw Failure("Metal or the Trim.metal shader file is unavailable.") }
         device = gpu
         queue = commands
         let lib = try gpu.makeLibrary(source: String(contentsOf: url, encoding: .utf8), options: nil)
-        guard let detect = lib.makeFunction(name: "detectMotion") else { throw Failure("Нет функции detectMotion.") }
+        guard let detect = lib.makeFunction(name: "detectMotion") else { throw Failure("The detectMotion shader is missing.") }
         motionPipeline = try gpu.makeComputePipelineState(function: detect)
+        guard let expand = lib.makeFunction(name: "expandMotion") else { throw Failure("The expandMotion shader is missing.") }
+        borderPipeline = try gpu.makeComputePipelineState(function: expand)
+        guard let write = lib.makeFunction(name: "writeTrim") else { throw Failure("The writeTrim shader is missing.") }
+        writePipeline = try gpu.makeComputePipelineState(function: write)
         let spec = MTLRenderPipelineDescriptor()
         spec.vertexFunction = lib.makeFunction(name: "cover")
         spec.fragmentFunction = lib.makeFunction(name: "trim")
         spec.colorAttachments[0].pixelFormat = Self.format
         pipeline = try gpu.makeRenderPipelineState(descriptor: spec)
-        var textures: CVMetalTextureCache?
-        guard CVMetalTextureCacheCreate(nil, nil, gpu, nil, &textures) == kCVReturnSuccess,
-              let textures else { throw Failure("Не удалось создать кеш Metal.") }
-        cache = textures
-    }
-
-    func wrap(_ buffer: CVPixelBuffer) throws -> (CVMetalTexture, MTLTexture) {
-        var cv: CVMetalTexture?
-        let status = CVMetalTextureCacheCreateTextureFromImage(nil, cache, buffer, nil,
-            Self.format, CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer), 0, &cv)
-        guard status == kCVReturnSuccess, let cv, let texture = CVMetalTextureGetTexture(cv)
-        else { throw Failure("Нет доступа к текстуре экрана (\(status)).") }
-        return (cv, texture)
     }
 
     func draw(_ source: MTLTexture, to dest: MTLTexture, _ options: Options,
               motion: MotionMask? = nil, previous: MTLTexture? = nil,
               nowMS: UInt64 = DispatchTime.now().uptimeNanoseconds / 1_000_000) throws -> MTLCommandBuffer {
+        guard source.width == dest.width, source.height == dest.height,
+              let command = queue.makeCommandBuffer()
+        else { throw Failure("The frame size differs from the display size, or Metal is unavailable.") }
+        var params = options
+        try motion?.encode(command, motionPipeline, borderPipeline, source: source, previous: previous,
+                           nowMS: nowMS, params: &params)
+        // Both the live layer and preview can be written directly. Avoid
+        // starting a graphics render pass even for a small calibration image.
+        let usage = dest.usage
+        if !dest.isFramebufferOnly, dest.pixelFormat == Self.format,
+           usage.isEmpty || usage.contains(.shaderWrite) {
+            guard let encoder = command.makeComputeCommandEncoder()
+            else { throw Failure("Metal could not create the correction overlay.") }
+            encoder.setComputePipelineState(writePipeline)
+            encoder.setTexture(source, index: 0)
+            encoder.setTexture(dest, index: 1)
+            encoder.setBytes(&params, length: MemoryLayout<Options>.stride, index: 0)
+            if let motion {
+                encoder.setBuffer(motion.excluded, offset: 0, index: 1)
+            } else {
+                var empty: UInt32 = 0
+                encoder.setBytes(&empty, length: MemoryLayout<UInt32>.stride, index: 1)
+            }
+            encoder.dispatchThreadgroups(MTLSize(width: (dest.width + 15) / 16, height: (dest.height + 15) / 16, depth: 1),
+                                         threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+            encoder.endEncoding()
+            return command
+        }
+
+        // Render-only targets also provide a reference for pixel comparisons.
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = dest
         pass.colorAttachments[0].loadAction = .dontCare
         pass.colorAttachments[0].storeAction = .store
-        guard source.width == dest.width, source.height == dest.height,
-              let command = queue.makeCommandBuffer()
-        else { throw Failure("Размеры кадра и экрана не совпали или Metal недоступен.") }
-        var params = options
-        try motion?.encode(command, motionPipeline, source: source, previous: previous,
-                           nowMS: nowMS, params: &params)
         guard let encoder = command.makeRenderCommandEncoder(descriptor: pass)
-        else { throw Failure("Metal не смог создать слой коррекции.") }
+        else { throw Failure("Metal could not create the correction overlay.") }
         encoder.setRenderPipelineState(pipeline)
         encoder.setFragmentTexture(source, index: 0)
         encoder.setFragmentBytes(&params, length: MemoryLayout<Options>.stride, index: 0)
         if let motion {
-            encoder.setFragmentBuffer(motion.remaining, offset: 0, index: 1)
+            encoder.setFragmentBuffer(motion.excluded, offset: 0, index: 1)
         } else {
             var empty: UInt32 = 0
             encoder.setFragmentBytes(&empty, length: MemoryLayout<UInt32>.stride, index: 1)
@@ -137,9 +193,12 @@ final class Renderer: @unchecked Sendable {
         let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: Self.format,
             width: w, height: h, mipmapped: false)
         desc.storageMode = .shared
-        desc.usage = [.shaderRead, .renderTarget]
-        guard bytes.count == w*h*4, let src = device.makeTexture(descriptor: desc),
-              let out = device.makeTexture(descriptor: desc) else { throw Failure("Нет памяти для пробы.") }
+        desc.usage = .shaderRead
+        guard bytes.count == w*h*4, let src = device.makeTexture(descriptor: desc)
+        else { throw Failure("Could not allocate memory for the preview.") }
+        desc.usage = .shaderWrite
+        guard let out = device.makeTexture(descriptor: desc)
+        else { throw Failure("Could not allocate memory for the preview.") }
         let area = MTLRegionMake2D(0, 0, w, h)
         bytes.withUnsafeBytes { src.replace(region: area, mipmapLevel: 0, withBytes: $0.baseAddress!, bytesPerRow: w*4) }
         let command = try draw(src, to: out, options)

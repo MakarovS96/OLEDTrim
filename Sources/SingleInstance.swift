@@ -24,7 +24,7 @@ import Darwin
         if fd < 0 {
             let reason = errno
             guard reason == EWOULDBLOCK else {
-                throw Failure("Не удалось заблокировать запуск второй копии OLEDTrim (код \(reason)).")
+                throw Failure("Could not acquire the single-instance lock for OLEDTrim (error \(reason)).")
             }
             DistributedNotificationCenter.default().postNotificationName(
                 reopen, object: nil, userInfo: nil, deliverImmediately: true)
