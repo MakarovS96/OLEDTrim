@@ -1,0 +1,187 @@
+import CoreVideo
+import IOSurface
+import Metal
+import QuartzCore
+
+// One screen-space tile contains 8 x 8 motion blocks. A bit in its mask means
+// that at least one pixel in that block needs correction.
+struct TilePatch {
+    let index: Int
+    let x, y, width, height: Int
+    let surface: IOSurfaceRef?
+
+    static func remove(_ index: Int) -> TilePatch {
+        TilePatch(index: index, x: 0, y: 0, width: 0, height: 0, surface: nil)
+    }
+}
+
+// Owns no input frames. One scan and its optional cropped writes finish
+// before the feed submits another scan. Never wait for Metal on the UI thread.
+final class TileRenderer {
+    private static let blocksPerSide = 8
+    private let gpu: Renderer
+    private let width, height, columns, rows: Int
+    private let motion: MotionMask
+    private let history: MTLBuffer
+    private let coverage: MTLBuffer
+    private var masks: [UInt64]
+    private var lastMS: UInt64?
+    private var lastSettings: SIMD4<Float>?
+    private var refresh = true
+    private var params = Options(offset: 0)
+
+    init(_ gpu: Renderer, width: Int, height: Int) throws {
+        self.gpu = gpu
+        self.width = width
+        self.height = height
+        motion = try MotionMask(gpu.device, width: width, height: height)
+        columns = motion.groups.width
+        rows = motion.groups.height
+        let count = columns * rows
+        guard let history = gpu.device.makeBuffer(length: count * MemoryLayout<SIMD2<UInt32>>.stride,
+                                                   options: .storageModePrivate),
+              let coverage = gpu.device.makeBuffer(length: count, options: .storageModeShared)
+        else { throw Failure("Could not allocate the motion history.") }
+        self.history = history
+        self.coverage = coverage
+        let n = Self.blocksPerSide
+        masks = Array(repeating: 0, count: ((columns+n-1)/n) * ((rows+n-1)/n))
+    }
+
+    private func encoder(_ command: MTLCommandBuffer, _ pipeline: MTLComputePipelineState) throws -> MTLComputeCommandEncoder {
+        guard let encoder = command.makeComputeCommandEncoder() else { throw Failure("Could not encode a tile pass.") }
+        encoder.setComputePipelineState(pipeline)
+        return encoder
+    }
+
+    func scan(_ source: MTLTexture, _ options: Options, repeated: Bool,
+              nowMS: UInt64 = DispatchTime.now().uptimeNanoseconds / 1_000_000) throws -> MTLCommandBuffer {
+        guard source.width == width, source.height == height, let command = gpu.queue.makeCommandBuffer()
+        else { throw Failure("The captured image no longer fits the tile grid.") }
+
+        let settings = SIMD4(options.offset, options.horizontal, options.pixels, options.split)
+        refresh = settings != lastSettings
+        lastSettings = settings
+        params = options
+        params.tileSize = UInt32(MotionMask.tileSize)
+        params.holdMS = MotionMask.holdMS
+        params.repeated = repeated && lastMS != nil ? 1 : 0
+        params.elapsedMS = .max
+        if let lastMS, nowMS >= lastMS { params.elapsedMS = UInt32(min(nowMS - lastMS, UInt64(params.holdMS))) }
+        lastMS = nowMS
+
+        let group = MTLSize(width: 16, height: 16, depth: 1)
+        let scan = try encoder(command, gpu.scanBlocks)
+        scan.setTexture(source, index: 0)
+        scan.setBytes(&params, length: MemoryLayout<Options>.stride, index: 0)
+        scan.setBuffer(motion.remaining, offset: 0, index: 1)
+        scan.setBuffer(history, offset: 0, index: 2)
+        scan.dispatchThreadgroups(motion.groups, threadsPerThreadgroup: group)
+        scan.endEncoding()
+
+        try motion.expand(command, gpu.expandMotionPipeline)
+
+        let ink = try encoder(command, gpu.findInk)
+        var invalidate: UInt32 = refresh ? 1 : 0
+        ink.setTexture(source, index: 0)
+        ink.setBytes(&params, length: MemoryLayout<Options>.stride, index: 0)
+        ink.setBuffer(motion.excluded, offset: 0, index: 1)
+        ink.setBuffer(coverage, offset: 0, index: 2)
+        ink.setBytes(&invalidate, length: 4, index: 3)
+        ink.dispatchThreadgroups(motion.groups, threadsPerThreadgroup: group)
+        ink.endEncoding()
+        return command
+    }
+
+    // After scan completion the only CPU readback is one byte per motion
+    // block. Unchanged blocks keep their original IOSurfaces in Core Animation.
+    private func layout() -> [UInt64] {
+        let n = Self.blocksPerSide
+        let across = (columns + n - 1) / n
+        let flags = coverage.contents().assumingMemoryBound(to: UInt8.self)
+        var result = [UInt64](repeating: 0, count: masks.count)
+        for y in 0..<rows {
+            for x in 0..<columns where flags[y * columns + x] == 2 {
+                result[y / n * across + x / n] |= 1 << ((y % n) * n + (x % n))
+            }
+        }
+        return result
+    }
+
+    private static let attributes: [String: Any] = [
+        kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any],
+        kCVPixelBufferMetalCompatibilityKey as String: true
+    ]
+
+    // Every published surface is immutable. Dropping the old layer contents
+    // lets the compositor retire it without racing a write to the next frame.
+    private func allocate(_ index: Int, mask: UInt64) throws -> (TilePatch, MTLTexture) {
+        let n = Self.blocksPerSide
+        let across = (columns + n - 1) / n
+        var left = n, right = 0, top = n, bottom = 0
+        var bits = mask
+        while bits != 0 {
+            let bit = bits.trailingZeroBitCount
+            left = min(left, bit % n)
+            right = max(right, bit % n + 1)
+            top = min(top, bit / n)
+            bottom = max(bottom, bit / n + 1)
+            bits &= bits - 1
+        }
+        let side = MotionMask.tileSize
+        let x = (index % across * n + left) * side
+        let y = (index / across * n + top) * side
+        let w = min(width - x, (right - left) * side)
+        let h = min(height - y, (bottom - top) * side)
+        var buffer: CVPixelBuffer?
+        guard CVPixelBufferCreate(nil, w, h, kCVPixelFormatType_32BGRA,
+                                  Self.attributes as CFDictionary, &buffer) == kCVReturnSuccess,
+              let buffer, let surface = CVPixelBufferGetIOSurface(buffer)?.takeUnretainedValue()
+        else { throw Failure("Could not allocate a correction tile.") }
+        if let profile = Renderer.space.copyPropertyList() {
+            IOSurfaceSetValue(surface, kIOSurfaceColorSpace, profile)
+        }
+        let spec = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: Renderer.format,
+                                                            width: w, height: h, mipmapped: false)
+        spec.storageMode = .shared
+        spec.usage = .shaderWrite
+        guard let texture = gpu.device.makeTexture(descriptor: spec, iosurface: surface, plane: 0)
+        else { throw Failure("Could not map the correction tile to Metal.") }
+        return (TilePatch(index: index, x: x, y: y, width: w, height: h, surface: surface), texture)
+    }
+
+    // A block that changes must go through a transparent hold before becoming
+    // stationary again. Thus a stable mask can only need rewriting on edits.
+    func render(_ source: MTLTexture) throws -> (patches: [TilePatch], command: MTLCommandBuffer?) {
+        let next = layout()
+        var patches = [TilePatch]()
+        var command: MTLCommandBuffer?
+        var writer: MTLComputeCommandEncoder?
+        defer { writer?.endEncoding() }
+        for i in next.indices {
+            if next[i] == masks[i] && (!refresh || next[i] == 0) { continue }
+            if next[i] == 0 {
+                patches.append(.remove(i))
+                continue
+            }
+            if writer == nil {
+                guard let cmd = gpu.queue.makeCommandBuffer() else { throw Failure("Metal is unavailable.") }
+                command = cmd
+                let pass = try encoder(cmd, gpu.writeTile)
+                pass.setTexture(source, index: 0)
+                pass.setBytes(&params, length: MemoryLayout<Options>.stride, index: 0)
+                pass.setBuffer(motion.excluded, offset: 0, index: 1)
+                writer = pass
+            }
+            let (patch, texture) = try allocate(i, mask: next[i])
+            var origin = SIMD2(UInt32(patch.x), UInt32(patch.y))
+            writer?.setTexture(texture, index: 1)
+            writer?.setBytes(&origin, length: MemoryLayout<SIMD2<UInt32>>.stride, index: 2)
+            writer?.dispatchThreadgroups(MTLSize(width: (patch.width+15)/16, height: (patch.height+15)/16, depth: 1),
+                                         threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+            patches.append(patch)
+        }
+        masks = next
+        return (patches, command)
+    }
+}

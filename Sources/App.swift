@@ -248,6 +248,10 @@ import SwiftUI
 @main @MainActor struct OLEDTrim {
     static func main() {
         let arguments = CommandLine.arguments
+        #if LIVE_COMPARISON
+        guard arguments.count > 1 else { return }
+        LiveProbe.run(arguments)
+        #else
         if arguments.contains("--self-test") { return runCheck(runTests) }
         if arguments.contains("--panel-test") { return runCheck(testPanel) }
 
@@ -265,6 +269,7 @@ import SwiftUI
         app.setActivationPolicy(.accessory)
         app.delegate = delegate
         withExtendedLifetime((instance, delegate)) { app.run() }
+        #endif
     }
 
     private static func runCheck(_ check: () throws -> Void) {

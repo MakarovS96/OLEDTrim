@@ -13,7 +13,7 @@ final class Glass: NSPanel, NSWindowDelegate {
         visibilityChanged?(occlusionState.contains(.visible))
     }
 
-    init(_ target: Target, layer: CAMetalLayer) {
+    init(_ target: Target, layer: CALayer) {
         super.init(contentRect: target.frame, styleMask: [.borderless, .nonactivatingPanel],
                    backing: .buffered, defer: true)
         delegate = self
@@ -32,7 +32,7 @@ final class Glass: NSPanel, NSWindowDelegate {
         install(layer, for: target)
     }
 
-    func install(_ layer: CAMetalLayer, for target: Target) {
+    func install(_ layer: CALayer, for target: Target) {
         let view = NSView(frame: NSRect(origin: .zero, size: target.frame.size))
         layer.frame = view.bounds
         view.layer = layer
@@ -40,7 +40,6 @@ final class Glass: NSPanel, NSWindowDelegate {
         contentView = view
         setFrame(target.frame, display: false)
         layer.contentsScale = target.scale
-        layer.drawableSize = CGSize(width: target.width, height: target.height)
     }
 
     func clearOverlay() {
@@ -50,7 +49,7 @@ final class Glass: NSPanel, NSWindowDelegate {
 }
 
 // A hide/show cycle invalidates callbacks even if both notifications arrive
-// before the capture queue finishes waiting for a drawable.
+// before the capture queue publishes its pending tiles.
 struct OverlayVisibility {
     private(set) var visible = true
     private(set) var generation: UInt64 = 0
@@ -65,30 +64,45 @@ struct OverlayVisibility {
     func permits(_ stamp: UInt64) -> Bool { visible && generation == stamp }
 }
 
-// A new source frame or a slider adjustment supersedes any delayed redraws.
-// Retrying an existing revision never replenishes its budget.
-struct PresentationRetry {
-    enum Action { case ready, retry, ignore }
-    private(set) var revision: UInt64 = 0
-    private var retries = 0
-    private var notified = false
+// The panel owns a fresh root each time a stream starts. All changes for a
+// frame, including removals, are published in one animation-free transaction.
+private final class TileCanvas {
+    private let root: CALayer
+    private let scale: CGFloat
+    private var layers: [Int: CALayer] = [:]
 
-    mutating func invalidate() {
-        revision &+= 1
-        retries = 0
+    init(_ root: CALayer, scale: CGFloat) {
+        self.root = root
+        self.scale = scale
     }
 
-    mutating func presented(_ frame: UInt64, didShow: Bool) -> Action {
-        if !didShow { return frame == revision && retries < 2 ? .retry : .ignore }
-        if notified { return .ignore }
-        notified = true
-        return .ready
+    @MainActor func clear() {
+        apply(layers.keys.map(TilePatch.remove))
     }
 
-    mutating func shouldRetry(_ dropped: UInt64) -> Bool {
-        guard dropped == revision, retries < 2 else { return false }
-        retries += 1
-        return true
+    @MainActor func apply(_ patches: [TilePatch]) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        for patch in patches {
+            guard let image = patch.surface else {
+                layers.removeValue(forKey: patch.index)?.removeFromSuperlayer()
+                continue
+            }
+            let tile = layers[patch.index] ?? CALayer()
+            if tile.superlayer == nil {
+                tile.contentsScale = scale
+                tile.magnificationFilter = .nearest
+                tile.minificationFilter = .nearest
+                root.addSublayer(tile)
+                layers[patch.index] = tile
+            }
+            let rect = CGRect(x: CGFloat(patch.x) / scale,
+                              y: root.bounds.height - CGFloat(patch.y + patch.height) / scale,
+                              width: CGFloat(patch.width) / scale, height: CGFloat(patch.height) / scale)
+            tile.frame = rect
+            tile.contents = image
+        }
     }
 }
 
@@ -120,32 +134,34 @@ enum StopDisposition {
 final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
     let work = DispatchQueue(label: "OLEDTrim.frames", qos: .userInteractive, autoreleaseFrequency: .workItem)
     private let renderer: Renderer
-    private let surface: CAMetalLayer
+    private let canvas: TileCanvas
     private let target: Target
     private let frameEvent: (Error?) -> Void
     private let streamStopped: (Error) -> Void
-    private typealias Input = (frame: CVPixelBuffer, holder: CVMetalTexture, texture: MTLTexture)
-
-    // A command can outlive the feed. Only its completion handler accesses
-    // this lease, so inputs can return to capture even if work is busy.
-    private final class InputLease: @unchecked Sendable {
-        private var retained: (Input, Input?, CaptureTextures)?
-        init(_ current: Input, _ prior: Input?, _ textures: CaptureTextures) {
-            retained = (current, prior, textures)
+    // Each GPU pass can outlive the feed. Hold only its own source until the
+    // last command finishes, even when a newer sample replaces latestFrame.
+    private struct Input {
+        let frame: CVPixelBuffer
+        let cache: CaptureTextures
+        let holder: CVMetalTexture
+        let texture: MTLTexture
+        init(_ frame: CVPixelBuffer, _ cache: CaptureTextures) throws {
+            self.frame = frame
+            self.cache = cache
+            (holder, texture) = try cache.wrap(frame)
         }
-        func release() { retained = nil }
     }
 
-    // Accessed only on work. Capture may get ahead of the last Metal submission.
+    // Accessed only on work. No queue of old frames and no previous image.
     private var latestFrame: CVPixelBuffer?
-    private var lastSubmittedInput: Input?
-    private var inFlight = false
+    private var freshInput = false
+    private(set) var isDrawing = false
     private var redrawPending = false
     private var textures: CaptureTextures?
-    private var motion: MotionMask?
+    private var tiles: TileRenderer?
     private var settleDeadline: DispatchTime?
     private var options: Options
-    private var presentation = PresentationRetry()
+    private var confirmed = false
     private var confirmAfter: DispatchTime?
     private var stopped = false  // Frames may stop before the delegate supplies a reason.
 
@@ -156,11 +172,11 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
     private var lifetime: Lifetime = .active
     private var disposition: StopDisposition = .allowResume
 
-    init(_ renderer: Renderer, _ surface: CAMetalLayer, _ target: Target, _ options: Options,
+    init(_ renderer: Renderer, _ surface: CALayer, _ target: Target, _ options: Options,
          streamStopped: ((Error) -> Void)? = nil,
          event: @escaping (Error?) -> Void) {
         self.renderer = renderer
-        self.surface = surface
+        canvas = TileCanvas(surface, scale: target.scale)
         self.target = target
         self.options = options
         self.frameEvent = event
@@ -170,21 +186,27 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
     func update(_ value: Options) {
         work.async {
             self.options = value
-            self.presentation.invalidate()
             self.paint()
         }
     }
 
     // Retirement is permanent. Keep listening for Stop Sharing while the
     // panel is hidden, but discard all input and presentation state.
-    func retire() {
+    @MainActor func retire() {
+        guard retireCapture() else { return }
+        // The stream delegate stays alive while hidden. Release its tile
+        // surfaces now, even if the user stays in Mission Control.
+        canvas.clear()
+    }
+
+    private func retireCapture() -> Bool {
         let changed = stopLock.withLock {
             guard lifetime == .active else { return false }
             lifetime = .retired
             return true
         }
-        guard changed else { return }
-        work.async { self.discardFrames() }
+        if changed { work.async { self.discardFrames() } }
+        return changed
     }
 
     private var canDraw: Bool {
@@ -226,9 +248,9 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
     private func discardFrames() {
         dispatchPrecondition(condition: .onQueue(work))
         latestFrame = nil
-        lastSubmittedInput = nil
+        freshInput = false
         textures = nil
-        motion = nil
+        tiles = nil
         settleDeadline = nil
         redrawPending = false
     }
@@ -298,11 +320,12 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
     func receive(_ frame: CVPixelBuffer, submit: (MTLCommandBuffer) -> Void = { $0.commit() }) {
         dispatchPrecondition(condition: .onQueue(work))
         guard !stopped, canDraw else { return }
-        guard CVPixelBufferGetWidth(frame) == target.width, CVPixelBufferGetHeight(frame) == target.height else {
-            return failFrame(Failure("The display size changed."))
+        guard CVPixelBufferGetWidth(frame) == target.width, CVPixelBufferGetHeight(frame) == target.height,
+              CVPixelBufferGetPixelFormatType(frame) == kCVPixelFormatType_32BGRA else {
+            return failFrame(Failure("The captured display size or pixel format changed."))
         }
         latestFrame = frame
-        presentation.invalidate()
+        freshInput = true
         paint(submit: submit)
     }
 
@@ -316,7 +339,6 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
                 return
             }
             self.settleDeadline = nil
-            self.presentation.invalidate()
             self.paint()
         }
     }
@@ -324,7 +346,7 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
     private func paint(submit: (MTLCommandBuffer) -> Void = { $0.commit() }) {
         dispatchPrecondition(condition: .onQueue(work))
         guard !stopped, let buffer = latestFrame, canDraw else { return }
-        guard !inFlight else {
+        guard !isDrawing else {
             redrawPending = true
             return
         }
@@ -332,76 +354,74 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
         do {
             let cache = try textures ?? CaptureTextures(renderer.device)
             textures = cache
-            let prior = lastSubmittedInput
-            let current: Input
-            if let prior, prior.frame === buffer {
-                current = prior
-            } else {
-                let (holder, texture) = try cache.wrap(buffer)
-                current = (buffer, holder, texture)
-            }
-            if motion == nil {
-                motion = try MotionMask(renderer.device, width: target.width, height: target.height)
-            }
-            guard let drawable = surface.nextDrawable() else { throw Failure("The Metal layer is unavailable.") }
-            guard canDraw else { return }
-            let cmd = try renderer.draw(current.texture, to: drawable.texture, options,
-                                        motion: motion, previous: prior?.texture)
-            if prior?.frame !== buffer {
-                lastSubmittedInput = current
-                let deadline = DispatchTime.now() + .milliseconds(Int(MotionMask.holdMS))
-                if prior == nil { confirmAfter = deadline }
+            let grid = try tiles ?? TileRenderer(renderer, width: target.width, height: target.height)
+            tiles = grid
+            let input = try Input(buffer, cache)
+            let now = DispatchTime.now()
+            let cmd = try grid.scan(input.texture, options, repeated: !freshInput,
+                                    nowMS: now.uptimeNanoseconds / 1_000_000)
+            if freshInput {
+                freshInput = false
+                let deadline = now + .milliseconds(Int(MotionMask.holdMS))
+                if confirmAfter == nil { confirmAfter = deadline }
                 if settleDeadline == nil { scheduleSettle(deadline) }
                 settleDeadline = deadline
             }
-            let lease = InputLease(current, prior, cache)
+            let canConfirm = confirmAfter.map { now >= $0 } ?? false
+            isDrawing = true
             cmd.addCompletedHandler { [weak self] result in
-                lease.release()
                 let error = result.error
                 self?.work.async { [weak self] in
-                    self?.didComplete(error: error)
+                    guard let self, !self.stopped, self.canDraw else { return }
+                    if let error { return self.failFrame(error) }
+                    self.drawChanges(input, canConfirm: canConfirm)
                 }
             }
-            let revision = presentation.revision
-            // The initial pass is transparent. Confirm a draw submitted
-            // after the initial hold, whether the source is moving or idle.
-            let canConfirm = confirmAfter.map { $0 <= .now() } ?? false
-            drawable.addPresentedHandler { [weak self] shown in
-                let didShow = shown.presentedTime > 0
-                self?.work.async { [weak self] in
-                    self?.didPresent(revision, didShow: didShow, canConfirm: canConfirm)
-                }
-            }
-            cmd.present(drawable)
-            inFlight = true
             submit(cmd)
         } catch {
             failFrame(error)
         }
     }
 
-    private func didComplete(error: Error?) {
-        guard !stopped, canDraw else { return }
-        inFlight = false
-        if let error { return failFrame(error) }
-        if redrawPending { paint() }
+    private func drawChanges(_ input: Input, canConfirm: Bool) {
+        guard let tiles else { return }
+        do {
+            let (patches, command) = try tiles.render(input.texture)
+            guard let command else { return publish(patches, canConfirm: canConfirm) }
+            command.addCompletedHandler { [weak self, input] result in
+                withExtendedLifetime(input) {}
+                let error = result.error
+                self?.work.async { [weak self] in
+                    guard let self, !self.stopped, self.canDraw else { return }
+                    if let error { return self.failFrame(error) }
+                    self.publish(patches, canConfirm: canConfirm)
+                }
+            }
+            command.commit()
+        } catch {
+            failFrame(error)
+        }
     }
 
-    private func didPresent(_ revision: UInt64, didShow: Bool, canConfirm: Bool) {
-        guard !stopped, canDraw, !didShow || canConfirm else { return }
-        switch presentation.presented(revision, didShow: didShow) {
-        case .ready:
-            frameEvent(nil)
-        case .ignore:
-            break
-        case .retry:
-            // A skipped presentation can be the last update on a static screen.
-            work.asyncAfter(deadline: .now() + .milliseconds(40)) { [weak self] in
-                guard let self, !self.stopped, self.canDraw,
-                      self.presentation.shouldRetry(revision) else { return }
-                self.paint()
-            }
+    private func publish(_ patches: [TilePatch], canConfirm: Bool) {
+        if patches.isEmpty && (confirmed || !canConfirm) {
+            return complete(canConfirm: canConfirm)
         }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.canDraw else { return }
+            self.canvas.apply(patches)
+            self.work.async { [weak self] in self?.complete(canConfirm: canConfirm) }
+        }
+    }
+
+    private func complete(canConfirm: Bool) {
+        guard !stopped, canDraw else { return }
+        isDrawing = false
+        if canConfirm && !confirmed {
+            confirmed = true
+            frameEvent(nil)
+        }
+        if redrawPending { paint() }
     }
 }
 
@@ -440,9 +460,8 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
         config.height = target.height
         config.captureResolution = .best
         config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(min(120, target.refresh)))
-        // Reserve one free slot at 120 Hz while the GPU reads an input pair
-        // and the newest pending frame waits for completion.
-        config.queueDepth = 4
+        // One input can be in flight, one pending and one available to capture.
+        config.queueDepth = 3
         config.showsCursor = false
         config.capturesAudio = false
         config.pixelFormat = kCVPixelFormatType_32BGRA
@@ -473,7 +492,7 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
         filter.includeMenuBar = true
         let config = makeCaptureConfiguration()
 
-        let layer = renderer.makeOverlayLayer()
+        let layer = CALayer()
         if let glass {
             glass.install(layer, for: target)
         } else {

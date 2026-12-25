@@ -1,4 +1,5 @@
 import AppKit
+import IOSurface
 import Metal
 import ScreenCaptureKit
 
@@ -210,22 +211,7 @@ private func checkAxes(_ gpu: Renderer) throws {
     try expect(visibility.permits(restored) && !visibility.permits(beforeHide), "Stale callback after exposure")
     print("PASS: overlay occlusion invalidates old callbacks")
 
-    var retry = PresentationRetry()
-    retry.invalidate()
-    try expect(retry.presented(retry.revision, didShow: true) == .ready, "First presentation did not signal ready")
-    retry.invalidate()
-    let old = retry.revision
-    try expect(retry.presented(old, didShow: false) == .retry, "Did not retry after initial success")
-    try expect(retry.shouldRetry(old), "Missing retry for a dropped frame")
-    retry.invalidate() // A newer frame or slider change arrived before the timer fired.
-    let latest = retry.revision
-    try expect(retry.presented(old, didShow: false) == .ignore, "Obsolete drop requested redraw")
-    try expect(!retry.shouldRetry(old), "Replayed a superseded frame")
-    try expect(retry.presented(latest, didShow: false) == .retry, "Dropped final frame ignored")
-    try expect(retry.shouldRetry(latest) && retry.shouldRetry(latest), "New frame did not get its retry budget")
-    try expect(!retry.shouldRetry(latest), "Unbounded retry on idle desktop")
-    try expect(retry.presented(latest, didShow: true) == .ignore, "Duplicate ready callback")
-    print("PASS: obsolete redraw suppressed, latest frame limited to two retries")
+    try checkTiles(gpu)
     for scale in [1, 2] {
         let image = TestStrip(scale: CGFloat(scale))
         try expect(image.pixelWidth == Int(TestStrip.size.width) * scale &&
@@ -266,25 +252,88 @@ private func checkAxes(_ gpu: Renderer) throws {
     print("PASS. Synthetic frames only. No capture.")
 }
 
-private func blankFrame(_ target: Target, token: NSObject? = nil) throws -> CVPixelBuffer {
+private func syntheticFrame(_ target: Target, lines: Bool = false, token: NSObject? = nil) throws -> CVPixelBuffer {
     var pixelBuffer: CVPixelBuffer?
     let attrs: [String:Any] = [kCVPixelBufferMetalCompatibilityKey as String: true,
                                kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String:Any]]
     guard CVPixelBufferCreate(nil, target.width, target.height, kCVPixelFormatType_32BGRA,
                               attrs as CFDictionary, &pixelBuffer) == kCVReturnSuccess,
-          let blank = pixelBuffer else { throw Failure("Cannot create synthetic frame") }
-    CVPixelBufferLockBaseAddress(blank, [])
-    memset(CVPixelBufferGetBaseAddress(blank)!, 0, CVPixelBufferGetBytesPerRow(blank)*target.height)
-    CVPixelBufferUnlockBaseAddress(blank, [])
-    if let token { CVBufferSetAttachment(blank, "test-token" as CFString, token, .shouldNotPropagate) }
-    return blank
+          let frame = pixelBuffer, CVPixelBufferLockBaseAddress(frame, []) == kCVReturnSuccess
+    else { throw Failure("Cannot create synthetic frame") }
+    defer { CVPixelBufferUnlockBaseAddress(frame, []) }
+    guard let base = CVPixelBufferGetBaseAddress(frame) else { throw Failure("Missing synthetic pixels") }
+    let pitch = CVPixelBufferGetBytesPerRow(frame)
+    memset(base, 0, pitch * target.height)
+    if lines {
+        // Horizontal edges on both sides of a 256-pixel boundary.
+        guard target.width >= 320, target.height >= 288 else { throw Failure("Panel test needs 320 × 288 pixels") }
+        for y in stride(from: 240, through: 272, by: 8) {
+            memset(base + y * pitch + 224 * 4, 255, 64 * 4)
+        }
+    }
+    if let token { CVBufferSetAttachment(frame, "test-token" as CFString, token, .shouldNotPropagate) }
+    return frame
 }
 
-// A retained attachment lets the test check which input backs the next draw
-// without exposing or reading any pixel buffers from the live capture path.
-private func checkPending(_ gpu: Renderer, _ layer: CAMetalLayer, _ target: Target, _ blank: CVPixelBuffer) throws {
-    let feed = Feed(gpu, layer, target, Options(offset: 0.14, pixels: Float(target.scale), overlay: 1)) { _ in }
-    defer { feed.end(); feed.work.sync {} }
+private func commitAndWait(_ command: MTLCommandBuffer) throws {
+    let completed = DispatchSemaphore(value: 0)
+    command.addCompletedHandler { _ in completed.signal() }
+    command.commit()
+    guard completed.wait(timeout: .now() + .seconds(3)) == .success else { throw Failure("GPU completion timed out") }
+    if let error = command.error { throw error }
+}
+
+private func checkTiles(_ gpu: Renderer) throws {
+    let target = Target(id: 0, frame: CGRect(x: 0, y: 0, width: 513, height: 385), scale: 1,
+                        refresh: 60, name: "Synthetic", vendor: 0, model: 0, serial: 0)
+    let textures = try CaptureTextures(gpu.device)
+    let tiles = try TileRenderer(gpu, width: target.width, height: target.height)
+    let options = Options(offset: 0.14, pixels: 1, overlay: 1)
+    func step(_ frame: CVPixelBuffer, at ms: UInt64, repeated: Bool = false) throws -> [TilePatch] {
+        let (holder, source) = try textures.wrap(frame)
+        defer { withExtendedLifetime(holder) {} }
+        try commitAndWait(tiles.scan(source, options, repeated: repeated, nowMS: ms))
+        let result = try tiles.render(source)
+        if let command = result.command { try commitAndWait(command) }
+        return result.patches
+    }
+    let lines = try syntheticFrame(target, lines: true)
+    let hold = UInt64(MotionMask.holdMS)
+    guard try step(lines, at: 0).isEmpty, try step(lines, at: hold - 1, repeated: true).isEmpty
+    else { throw Failure("Tiles appeared before the motion hold elapsed") }
+    let added = try step(lines, at: hold, repeated: true)
+    let surfaces = added.compactMap(\.surface)
+    let bytes = surfaces.reduce(0) { $0 + IOSurfaceGetAllocSize($1) }
+    guard added.count == 4, surfaces.count == 4, bytes > 0, bytes < target.width * target.height * 4
+    else { throw Failure("Expected four small correction surfaces, got \(surfaces.count) using \(bytes) bytes") }
+    guard try step(lines, at: hold + 1).isEmpty else { throw Failure("Unchanged tiles were rewritten") }
+    let removed = try step(syntheticFrame(target), at: hold + 2)
+    guard Set(removed.map(\.index)) == Set(added.map(\.index)), removed.allSatisfy({ $0.surface == nil })
+    else { throw Failure("Tile removals did not match the previous output") }
+    print("PASS: four sparse correction tiles (\(bytes) bytes), stable reuse and removal")
+}
+
+@MainActor private func events(_ seconds: Double) {
+    let until = Date(timeIntervalSinceNow: seconds)
+    while Date() < until {
+        if let event = NSApp.nextEvent(matching:.any, until:until, inMode:.default, dequeue:true) { NSApp.sendEvent(event) }
+        NSApp.updateWindows()
+    }
+}
+
+// Tile publication runs on the main queue, including when a blank frame clears
+// the last tile. Never block that queue while waiting for the whole feed.
+@MainActor private func waitForPanel(_ message: String, until ready: () -> Bool) throws {
+    let deadline = DispatchTime.now() + .seconds(3)
+    while !ready() {
+        guard DispatchTime.now() < deadline else { throw Failure(message) }
+        events(0.01)
+    }
+}
+
+// The only frame containing ink is also the newest pending input. Its visible
+// tiles prove that it reached Metal and settled without another capture frame.
+@MainActor private func checkPending(_ feed: Feed, _ layer: CALayer, _ target: Target, _ blank: CVPixelBuffer) throws {
     weak var newest: NSObject?
     let first: MTLCommandBuffer = try feed.work.sync {
         var held: [MTLCommandBuffer] = []
@@ -293,83 +342,59 @@ private func checkPending(_ gpu: Renderer, _ layer: CAMetalLayer, _ target: Targ
         try autoreleasepool {
             let token = NSObject()
             dropped = token
-            feed.receive(try blankFrame(target, token: token)) { held.append($0) }
+            feed.receive(try syntheticFrame(target, token: token)) { held.append($0) }
         }
         guard dropped != nil else { throw Failure("Second frame was not queued") }
         try autoreleasepool {
             let token = NSObject()
             newest = token
-            feed.receive(try blankFrame(target, token: token)) { held.append($0) }
+            feed.receive(try syntheticFrame(target, lines: true, token: token)) { held.append($0) }
         }
         guard held.count == 1, dropped == nil, newest != nil else { throw Failure("Pending frame was not replaced") }
         return held[0]
     }
     first.commit()
-    first.waitUntilCompleted()
-    if let error = first.error { throw error }
-    // Drain the work enqueued by completion, then the pending GPU submission.
-    feed.work.sync {}
-    guard let fence = gpu.queue.makeCommandBuffer() else { throw Failure("Cannot drain pending draw") }
-    fence.commit()
-    fence.waitUntilCompleted()
-    if let error = fence.error { throw error }
-    let probe: MTLCommandBuffer? = feed.work.sync {
-        var command: MTLCommandBuffer?
-        feed.receive(blank) { command = $0 }
-        return command
+    try waitForPanel("Missing settled tiles for the newest pending input") {
+        !(layer.sublayers ?? []).isEmpty && feed.work.sync { !feed.isDrawing }
     }
-    // Replacing "latestFrame" would drop the token unless the pending frame actually
-    // became the source used for motion comparison by this probe.
-    guard let probe, newest != nil else { throw Failure("Latest pending frame never reached Metal") }
-    // Keep the capture queue occupied until Metal finishes. The prior input
-    // should be free immediately, even with a fresh pending frame.
+    guard newest != nil, let tiles = layer.sublayers, tiles.allSatisfy({
+        $0.contents != nil && !$0.frame.isEmpty && $0.frame.width * $0.frame.height < layer.bounds.width * layer.bounds.height
+    }) else { throw Failure("Missing idle input or invalid tile content or size") }
+
+    // Replacing the idle input must free its capture token immediately. A
+    // running scan can still need its source for a second pass on the work queue.
+    weak var current: NSObject?
+    weak var waiting: NSObject?
     try feed.work.sync {
-        weak var waiting: NSObject?
+        var command: MTLCommandBuffer?
+        try autoreleasepool {
+            let token = NSObject()
+            current = token
+            feed.receive(try syntheticFrame(target, token: token)) { command = $0 }
+        }
+        guard let command, newest == nil, current != nil else { throw Failure("Idle input retained after replacement") }
         try autoreleasepool {
             let token = NSObject()
             waiting = token
-            feed.receive(try blankFrame(target, token: token))
+            feed.receive(try syntheticFrame(target, token: token))
         }
-        guard newest != nil, waiting != nil else { throw Failure("Missing in-flight input") }
-        probe.commit()
-        probe.waitUntilCompleted()
-        if let error = probe.error { throw error }
-        guard newest == nil, waiting != nil else { throw Failure("Previous input retained after Metal completion") }
+        guard current != nil, waiting != nil else { throw Failure("Missing in-flight or pending input") }
+        try commitAndWait(command)
+        guard waiting != nil else { throw Failure("Pending frame lost while capture queue was busy") }
     }
-    print("PASS: latest pending frame reached Metal and prior input released while capture queue was busy")
+    try waitForPanel("Blank input did not remove the settled tiles") {
+        (layer.sublayers ?? []).isEmpty && feed.work.sync { !feed.isDrawing }
+    }
+    guard current == nil, waiting != nil else { throw Failure("Unexpected capture input retained at idle") }
+    feed.end()
+    feed.work.sync {}
+    guard waiting == nil else { throw Failure("Idle redraw input retained after shutdown") }
+    print("PASS: sparse tiles settled and cleared, pending input replaced, capture inputs released on time")
 }
 
-// Observe real drawables on the feed queue. A skipped presentation can still
-// report completion, so check visible output separately from the settling draw.
-private final class SettleProbe: CAMetalLayer {
-    var sourceLayer: CAMetalLayer?
-    let afterHold = DispatchSemaphore(value: 0)
-    private var deadline: DispatchTime?
-
-    override func nextDrawable() -> (any CAMetalDrawable)? {
-        guard let drawable = sourceLayer?.nextDrawable() else { return nil }
-        if let deadline {
-            if DispatchTime.now() >= deadline {
-                drawable.addPresentedHandler { [afterHold] _ in afterHold.signal() }
-            }
-        } else {
-            deadline = .now() + .milliseconds(Int(MotionMask.holdMS))
-        }
-        return drawable
-    }
-}
-
-// Explicit integration check for a transparent, click-through panel. No TCC
-// access: a blank texture is supplied by the test itself.
+// Test a transparent, click-through panel with synthetic pixels only.
 @MainActor func testPanel() throws {
     NSApp.setActivationPolicy(.accessory)
-    func events(_ seconds: Double) {
-        let until = Date(timeIntervalSinceNow: seconds)
-        while Date() < until {
-            if let event = NSApp.nextEvent(matching:.any, until:until, inMode:.default, dequeue:true) { NSApp.sendEvent(event) }
-            NSApp.updateWindows()
-        }
-    }
     NSApp.finishLaunching()
     let available = Target.available()
     guard available.count == 1, let t = available.first, let screen = Target.screen(for: t.id)
@@ -377,6 +402,7 @@ private final class SettleProbe: CAMetalLayer {
     let gpu = try Renderer()
     let layer = gpu.makeOverlayLayer()
     let panel = Glass(t, layer: layer)
+    layer.drawableSize = CGSize(width: t.width, height: t.height)
     defer { panel.orderOut(nil); panel.close() }
     panel.orderFrontRegardless()
     events(0.2)
@@ -416,7 +442,7 @@ private final class SettleProbe: CAMetalLayer {
     events(0.15)
     guard presented.wait(timeout: .now()) == .success else { throw Failure("No visible presentation") }
     print("PASS: presented transparent Metal layer only on",screen.localizedName,layer.drawableSize)
-    let blank = try blankFrame(t)
+    let blank = try syntheticFrame(t)
     let options = Options(offset: 0.14, pixels: Float(t.scale), overlay: 1)
     let interrupted = Feed(gpu, layer, t, options) { _ in }
     interrupted.retire()
@@ -428,7 +454,13 @@ private final class SettleProbe: CAMetalLayer {
         throw Failure("A replacement ignored Stop Sharing")
     }
 
-    let old = Feed(gpu, layer, t, options) { _ in }
+    let previous = CALayer()
+    previous.frame = CGRect(origin: .zero, size: t.frame.size)
+    let old = Feed(gpu, previous, t, options) { _ in }
+    try old.work.sync { old.receive(try syntheticFrame(t, lines: true)) }
+    try waitForPanel("No tiles before hiding the overlay") {
+        !(previous.sublayers ?? []).isEmpty && old.work.sync { !old.isDrawing }
+    }
     let held: MTLCommandBuffer? = old.work.sync {
         var command: MTLCommandBuffer?
         old.receive(blank) { command = $0 }
@@ -436,6 +468,7 @@ private final class SettleProbe: CAMetalLayer {
     }
     guard let held else { throw Failure("No pre-occlusion command") }
     old.retire()
+    guard (previous.sublayers ?? []).isEmpty else { throw Failure("Retired feed retained tiles") }
     panel.clearOverlay()
     try old.work.sync {
         var submitted = false
@@ -443,41 +476,38 @@ private final class SettleProbe: CAMetalLayer {
         try autoreleasepool {
             let token = NSObject()
             hidden = token
-            old.receive(try blankFrame(t, token: token)) { _ in submitted = true }
+            old.receive(try syntheticFrame(t, token: token)) { _ in submitted = true }
         }
         guard !submitted, hidden == nil else { throw Failure("Hidden frame submitted or retained") }
     }
     guard old.beginReplacement(), old.finishReplacement() else {
         throw Failure("The old feed could not be retired")
     }
-    let freshLayer = gpu.makeOverlayLayer()
+    let freshLayer = CALayer()
     panel.install(freshLayer, for: t)
-    held.commit()
-    held.waitUntilCompleted()
+    defer { freshLayer.sublayers = nil }
+    try commitAndWait(held)
     events(0.1)
-    guard panel.contentView?.layer === freshLayer else { throw Failure("Old layer survived exposure") }
+    guard panel.contentView?.layer === freshLayer, (previous.sublayers ?? []).isEmpty else {
+        throw Failure("Old tiles survived exposure")
+    }
     let restored = DispatchSemaphore(value: 0)
-    let probe = SettleProbe()
-    probe.sourceLayer = freshLayer
-    let feed = Feed(gpu, probe, t, options) { error in
-        if error == nil { restored.signal() }
+    let failed = DispatchSemaphore(value: 0)
+    let feed = Feed(gpu, freshLayer, t, options) { error in
+        if error == nil { restored.signal() } else { failed.signal() }
     }
+    defer { feed.end() }
     feed.work.sync { feed.receive(blank) }
-    func received(_ signal: DispatchSemaphore) -> Bool {
-        let deadline = DispatchTime.now() + .seconds(2)
-        while signal.wait(timeout: .now()) != .success {
-            if DispatchTime.now() >= deadline { return false }
-            events(0.04)
-        }
-        return true
+    try waitForPanel("No ready event after a fresh blank input") {
+        restored.wait(timeout: .now()) == .success
     }
-    let redrew = received(restored) && received(probe.afterHold)
-    feed.end()
-    guard redrew else {
-        throw Failure("Missing visible output or settling redraw after exposure")
+    try waitForPanel("The fresh feed did not finish its first redraw") {
+        feed.work.sync { !feed.isDrawing }
     }
-    print("PASS: retired feed, Stop Sharing, and visible output after a fresh frame settled")
-    try checkPending(gpu, freshLayer, t, blank)
+    guard (freshLayer.sublayers ?? []).isEmpty else { throw Failure("Blank input created tiles") }
+    print("PASS: retired feed, Stop Sharing, and a clean blank frame after exposure")
+    try checkPending(feed, freshLayer, t, blank)
+    guard failed.wait(timeout: .now()) != .success else { throw Failure("Tile feed reported an error") }
     events(0.05)
     // Regression: make the last callback(s) run only AFTER Feed is destroyed.
     // Holding submission here makes teardown deterministic even on a fast GPU.
@@ -501,11 +531,7 @@ private final class SettleProbe: CAMetalLayer {
         guard commands.count == 1, released == nil else {
             throw Failure("Unexpected outstanding commands or Feed lifetime (cycle \(i))")
         }
-        for command in commands { command.commit() }
-        for command in commands {
-            command.waitUntilCompleted()
-            if let error = command.error { throw error }
-        }
+        for command in commands { try commitAndWait(command) }
         events(0.025)
     }
     print("PASS: 20 shutdowns, one late Metal completion with and without pending frames, no live Feed retained")

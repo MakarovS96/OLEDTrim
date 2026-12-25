@@ -54,6 +54,31 @@ private final class Pattern: NSView {
     }
 }
 
+#if LIVE_COMPARISON
+// Sparse text for two consecutive short measurements. This process
+// only draws the backdrop. The probe excludes its own windows from capture.
+private final class Samples: NSView {
+    override var isOpaque: Bool { true }
+    var rightOffset: CGFloat = 0
+
+    override func draw(_ dirtyRect: NSRect) {
+        dark.setFill()
+        bounds.fill()
+        for column in 0..<2 {
+            let x = floor(bounds.width * (column == 0 ? 0.10 : 0.56))
+            for (row, size) in [24, 18, 16, 14, 13, 12, 11].enumerated() {
+                let y = floor(bounds.midY) + CGFloat(3 - row) * 40 + (column == 1 ? rightOffset : 0)
+                let label = column == 0 ? "Aa Bb EH 808 · White on black" : "0123456789 · Thin lines II ll"
+                (label as NSString).draw(at: NSPoint(x: x, y: y), withAttributes: [
+                    .font: NSFont.systemFont(ofSize: CGFloat(size)),
+                    .foregroundColor: NSColor(white: column == 0 ? 0.96 : 0.70, alpha: 1)
+                ])
+            }
+        }
+    }
+}
+#endif
+
 private struct Window {
     let id: CGWindowID
     let pid: pid_t
@@ -175,12 +200,29 @@ private final class Probe {
     private var closed: Set<CGWindowID> = []
     private var glass: CGWindowID = 0
 
-    init(staticStrip: Bool) throws {
-        self.staticStrip = staticStrip
+    private static func targetApp() throws -> NSRunningApplication {
+        #if LIVE_COMPARISON
+        if CommandLine.arguments.contains("--comparison") {
+            let apps = NSRunningApplication.runningApplications(withBundleIdentifier: "local.oledtrim.tilesprobe")
+            guard apps.count == 1, let app = apps.first, let url = app.bundleURL?.resolvingSymlinksInPath()
+            else { throw Issue.app }
+            let stage = url.deletingLastPathComponent()
+            guard url.lastPathComponent == "OLEDTrim Tile Test.app",
+                  stage.lastPathComponent.hasPrefix("OLEDTrimTiles."),
+                  ["/tmp", "/private/tmp"].contains(stage.deletingLastPathComponent().path)
+            else { throw Issue.app }
+            return app
+        }
+        #endif
         let apps = NSRunningApplication.runningApplications(withBundleIdentifier: "local.oledtrim.mac")
         guard apps.count == 1, let app = apps.first,
               app.bundleURL?.path == "/Applications/OLEDTrim.app" else { throw Issue.app }
-        let process = app.processIdentifier
+        return app
+    }
+
+    init(staticStrip: Bool) throws {
+        self.staticStrip = staticStrip
+        let process = try Self.targetApp().processIdentifier
         pid = process
         let layers = try visibleWindows().filter { $0.pid == process && $0.level == 2 }
         guard layers.count == 1, let layer = layers.first else { throw Issue.glass }
@@ -204,7 +246,7 @@ private final class Probe {
         background = Self.panel(panelFrame, strip)
     }
 
-    private static func panel(_ frame: CGRect, _ pattern: Pattern) -> NSPanel {
+    private static func panel(_ frame: CGRect, _ pattern: NSView) -> NSPanel {
         let panel = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
                             backing: .buffered, defer: false)
         panel.isReleasedWhenClosed = false
@@ -221,6 +263,43 @@ private final class Probe {
         panel.contentView = pattern
         return panel
     }
+
+    #if LIVE_COMPARISON
+    static func showSamples(moving: Bool) async throws {
+        let screens = NSScreen.screens.filter { screen in
+            guard let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID
+            else { return false }
+            return CGDisplayIsBuiltin(id) == 0 && CGDisplayIsActive(id) != 0 &&
+                CGDisplayIsInMirrorSet(id) == 0 && CGDisplayRotation(id) == 0
+        }
+        guard screens.count == 1, let screen = screens.first,
+              screen.frame.width >= 960, screen.frame.height >= 480 else { throw Issue.display }
+        let view = Samples(frame: NSRect(origin: .zero, size: screen.frame.size))
+        let backdrop = panel(screen.frame, view)
+        defer { backdrop.close() }
+        backdrop.ignoresMouseEvents = false
+        backdrop.collectionBehavior = [.transient, .ignoresCycle]
+        let close = NSButton(title: "Close Samples", target: NSApp, action: #selector(NSApplication.terminate(_:)))
+        close.frame = NSRect(x: view.bounds.maxX - 160, y: view.bounds.maxY - 84, width: 144, height: 36)
+        view.addSubview(close)
+        backdrop.orderFrontRegardless()
+        guard backdrop.screen == screen, backdrop.frame == screen.frame else { throw Issue.display }
+        let mode = moving ? "moving" : "static"
+        log("READY \(mode) samples for 45 seconds on \(screen.localizedName)")
+        let start = now
+        if moving {
+            // Leave the left column still. Move the right by 4 pt per tick
+            // so capture keeps delivering new frames throughout both runs.
+            for tick in 1...1350 {
+                try await wait(until: start + Double(tick) / 30)
+                view.rightOffset = CGFloat(60 - abs(tick % 60 - 30) * 4)
+                view.needsDisplay = true
+            }
+        } else {
+            try await wait(until: start + 45)
+        }
+    }
+    #endif
 
     private func show(_ side: Side) {
         let frame = CGRect(x: panelFrame.minX + 16 + (side == .left ? 0 : 352),
@@ -398,8 +477,23 @@ private final class Probe {
 }
 
 let arguments = Array(CommandLine.arguments.dropFirst())
-guard arguments.allSatisfy({ ["--control", "--static-strip"].contains($0) }) else {
-    log("Usage: check-mission-control.sh [--control] [--static-strip]")
+var allowed = ["--control", "--static-strip"]
+#if LIVE_COMPARISON
+allowed.append("--comparison")
+if arguments == ["--samples"] || arguments == ["--moving-samples"] {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    Task { @MainActor in
+        do { try await Probe.showSamples(moving: arguments == ["--moving-samples"]) }
+        catch { log("FAIL samples \(error)"); exit(1) }
+        app.terminate(nil)
+    }
+    app.run()
+    exit(0)
+}
+#endif
+guard arguments.allSatisfy({ allowed.contains($0) }) else {
+    log("Usage: check-mission-control.sh " + allowed.map { "[\($0)]" }.joined(separator: " "))
     exit(2)
 }
 guard CGPreflightScreenCaptureAccess() else {

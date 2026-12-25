@@ -1,15 +1,21 @@
 #!/bin/bash
-# Usage: bash Tools/check-pixels.sh /path/to/OLEDTrim-0.4.0 [candidate-root]
+# Usage: bash Tools/check-pixels.sh /path/to/OLEDTrim-0.4.2 [candidate-root]
 # Both trees run the same synthetic inputs on this GPU. No screen access.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd -P)
-reference=${1:?Pass the 0.4.0 source root as the first argument}
+reference=${1:?Pass a reference source tree as the first argument}
 candidate=${2:-"$here/.."}
 tmp=$(mktemp -d /private/tmp/OLEDTrimPixels.XXXXXXXX)
 trap 'rm -rf -- "$tmp"' EXIT
 draw() {
-    local root=$1 app="$tmp/$2.app" output="$tmp/$2.bgra"
-    shift 2
+    local root=$1 app="$tmp/$2.app" output="$tmp/$2"
+    local inputs=("$root/Sources/Renderer.swift" "$root/Sources/Preview.swift" "$here/CheckPixels.swift")
+    local mode=--render
+    if [[ -f "$root/Sources/Tiles.swift" ]]; then
+        inputs+=(-D TILED "$root/Sources/Tiles.swift")
+    fi
+    # 0.4.0 used render passes. Later builds use the compute path for ordinary draws.
+    if grep -q '\.shaderWrite' "$root/Sources/Renderer.swift"; then mode=--compute; fi
     mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
     cp "$root/Sources/Trim.metal" "$app/Contents/Resources/"
     cat > "$app/Contents/Info.plist" <<'PLIST'
@@ -22,14 +28,25 @@ draw() {
 </dict></plist>
 PLIST
     swiftc -target arm64-apple-macos14.4 -swift-version 5 -O -whole-module-optimization \
-        "$root/Sources/Renderer.swift" "$root/Sources/Preview.swift" "$here/CheckPixels.swift" \
+        "${inputs[@]}" \
         -o "$app/Contents/MacOS/CheckPixels"
     codesign --force -s - "$app"
     codesign --verify --strict "$app"
-    "$app/Contents/MacOS/CheckPixels" "$@" > "$output"
-    test -s "$output"
+    "$app/Contents/MacOS/CheckPixels" "$mode" > "$output.bgra"
+    "$app/Contents/MacOS/CheckPixels" "$mode" --sparse > "$output-sparse.bgra"
 }
 draw "$reference" reference
-draw "$candidate" candidate --compute
-cmp "$tmp/reference.bgra" "$tmp/candidate.bgra"
-echo "PASS: $(wc -c < "$tmp/reference.bgra" | tr -d ' ') identical BGRA bytes across 396 generated frames and six text previews"
+draw "$candidate" candidate
+compare() {
+    local referenceFile="$tmp/reference$1.bgra" candidateFile="$tmp/candidate$1.bgra"
+    local count
+    count=$(wc -c < "$referenceFile" | tr -d ' ')
+    if [[ "$count" != "$2" ]]; then
+        echo "FAIL $3 produced $count bytes, expected $2" >&2
+        exit 1
+    fi
+    cmp "$referenceFile" "$candidateFile"
+    echo "PASS: $count identical BGRA bytes across $3"
+}
+compare "" 71158920 "396 generated frames and six text previews"
+compare "-sparse" "$((529 * 523 * 4 * 20))" "20 sparse frames with seams, motion and setting changes"

@@ -142,3 +142,105 @@ fragment float4 trim(float4 p [[position]], texture2d<float> source [[texture(0)
                      device const uchar *excluded [[buffer(1)]]) {
     return correct(p.xy, source, o, excluded);
 }
+
+// Live capture stores two position-sensitive sums per 32x32 block. The first
+// frame is always hidden. A repeated frame only advances the hold timer.
+kernel void scanBlocks(texture2d<float, access::read> source [[texture(0)]],
+                       constant Options &o [[buffer(0)]],
+                       device uint *remaining [[buffer(1)]],
+                       device uint2 *history [[buffer(2)]],
+                       uint2 group [[threadgroup_position_in_grid]],
+                       uint2 tid [[thread_position_in_threadgroup]],
+                       uint lane [[thread_index_in_threadgroup]]) {
+    uint2 size(source.get_width(), source.get_height());
+    uint i = group.y * ((size.x + 31) / 32) + group.x;
+    if (o.repeated) {
+        if (lane == 0) remaining[i] -= min(remaining[i], o.elapsedMS);
+        return;
+    }
+
+    threadgroup atomic_uint first, second;
+    if (lane == 0) {
+        atomic_store_explicit(&first, 0u, memory_order_relaxed);
+        atomic_store_explicit(&second, 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint2 sums = 0;
+    for (uint y = 0; y < 2; ++y) {
+        for (uint x = 0; x < 2; ++x) {
+            uint2 p = group * 32 + tid * 2 + uint2(x, y);
+            if (all(p < size)) {
+                uint3 rgb = uint3(source.read(p).rgb * 65535.f + .5f);
+                uint value = rgb.r + 65537u * rgb.g + 16777619u * rgb.b;
+                uint position = lane * 4 + y * 2 + x + 1;
+                // Unweighted averages lose narrow strokes moving inside a block.
+                uint v = value ^ (position * 0x9e3779b9u);
+                v = (v ^ (v >> 16)) * 0x85ebca6bu;
+                sums += uint2(v, (v ^ (v >> 13)) * (2 * position + 1));
+            }
+        }
+    }
+    sums = simd_sum(sums);
+    if (simd_is_first()) {
+        atomic_fetch_add_explicit(&first, sums.x, memory_order_relaxed);
+        atomic_fetch_add_explicit(&second, sums.y, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0) {
+        uint2 next(atomic_load_explicit(&first, memory_order_relaxed),
+                   atomic_load_explicit(&second, memory_order_relaxed));
+        if (o.elapsedMS == 0xffffffffu || any(next != history[i])) remaining[i] = o.holdMS;
+        else remaining[i] -= min(remaining[i], o.elapsedMS);
+        history[i] = next;
+    }
+}
+
+// One byte per block. Zero means moving, one is stationary and clear, two
+// contains corrected pixels. A changed neighbor also invalidates the block
+// because expandMotion includes a one-block border around all motion.
+kernel void findInk(texture2d<float> source [[texture(0)]],
+                    constant Options &o [[buffer(0)]],
+                    device const uchar *excluded [[buffer(1)]],
+                    device uchar *coverage [[buffer(2)]],
+                    constant uint &refresh [[buffer(3)]],
+                    uint2 group [[threadgroup_position_in_grid]],
+                    uint2 tid [[thread_position_in_threadgroup]],
+                    uint lane [[thread_index_in_threadgroup]]) {
+    uint2 size(source.get_width(), source.get_height());
+    uint i = group.y * ((size.x + 31) / 32) + group.x;
+    if (excluded[i]) {
+        if (lane == 0) coverage[i] = 0;
+        return;
+    }
+    threadgroup atomic_uint ink;
+    if (lane == 0) {
+        // Broadcast the decision before updating coverage in place.
+        atomic_store_explicit(&ink, !refresh && coverage[i] ? 3u : 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (atomic_load_explicit(&ink, memory_order_relaxed) == 3u) return;
+    bool occupied = false;
+    for (uint y = 0; y < 2; ++y) {
+        for (uint x = 0; x < 2; ++x) {
+            uint2 p = group * 32 + tid * 2 + uint2(x, y);
+            if (all(p < size) && correct(float2(p) + .5f, source, o, excluded).a > 0)
+                occupied = true;
+        }
+    }
+    bool found = simd_any(occupied);
+    if (simd_is_first() && found) atomic_store_explicit(&ink, 2u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0) coverage[i] = uchar(atomic_load_explicit(&ink, memory_order_relaxed));
+}
+
+// Always sample in global screen coordinates, including diagonal neighbors
+// across tile boundaries. Only the output texture is cropped.
+kernel void writeTile(texture2d<float> source [[texture(0)]],
+                      texture2d<float, access::write> dest [[texture(1)]],
+                      constant Options &o [[buffer(0)]],
+                      device const uchar *excluded [[buffer(1)]],
+                      constant uint2 &origin [[buffer(2)]],
+                      uint2 pos [[thread_position_in_grid]]) {
+    if (pos.x >= dest.get_width() || pos.y >= dest.get_height()) return;
+    dest.write(correct(float2(origin + pos) + .5f, source, o, excluded), pos);
+}

@@ -66,6 +66,10 @@ final class MotionMask {
         encoder.dispatchThreadgroups(groups, threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
         encoder.endEncoding()
 
+        try self.expand(cmd, expand)
+    }
+
+    func expand(_ cmd: MTLCommandBuffer, _ expand: MTLComputePipelineState) throws {
         // One neighborhood lookup per tile instead of one per output pixel.
         guard let border = cmd.makeComputeCommandEncoder() else { throw Failure("Could not expand the motion mask.") }
         var grid = SIMD2<UInt32>(UInt32(groups.width), UInt32(groups.height))
@@ -111,7 +115,10 @@ final class Renderer: @unchecked Sendable {
     private let renderPipeline: MTLRenderPipelineState
     private let writePipeline: MTLComputePipelineState
     private let motionPipeline: MTLComputePipelineState
-    private let expandMotionPipeline: MTLComputePipelineState
+    let expandMotionPipeline: MTLComputePipelineState
+    let scanBlocks: MTLComputePipelineState
+    let findInk: MTLComputePipelineState
+    let writeTile: MTLComputePipelineState
     static let format: MTLPixelFormat = .bgra8Unorm_srgb
     static let space = CGColorSpace(name: CGColorSpace.displayP3)!
 
@@ -131,6 +138,9 @@ final class Renderer: @unchecked Sendable {
         motionPipeline = try makeComputePipeline("detectMotion")
         expandMotionPipeline = try makeComputePipeline("expandMotion")
         writePipeline = try makeComputePipeline("writeTrim")
+        scanBlocks = try makeComputePipeline("scanBlocks")
+        findInk = try makeComputePipeline("findInk")
+        writeTile = try makeComputePipeline("writeTile")
 
         let spec = MTLRenderPipelineDescriptor()
         spec.vertexFunction = lib.makeFunction(name: "cover")
@@ -161,8 +171,8 @@ final class Renderer: @unchecked Sendable {
         var params = options
         try motion?.encode(command, motionPipeline, expandMotionPipeline,
                            source: source, previous: previous, nowMS: nowMS, params: &params)
-        // Both the live layer and preview can be written directly. Avoid
-        // starting a graphics render pass even for a small calibration image.
+        // Previews and the full-frame reference can be written directly.
+        // Live output uses the cropped tile writer in TileRenderer.
         let usage = dest.usage
         if !dest.isFramebufferOnly, dest.pixelFormat == Self.format,
            usage.isEmpty || usage.contains(.shaderWrite) {

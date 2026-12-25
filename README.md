@@ -4,11 +4,13 @@ OLEDTrim is an experimental menu bar app for Apple silicon Macs. It adjusts the 
 
 **This project was entirely vibe-coded with Codex.** The original Windows project is [oguz463/OLEDTextFix](https://github.com/oguz463/OLEDTextFix).
 
+**Development version 0.5.0 (build 17)** uses Swift and Metal throughout. It stores the correction in cropped tiles and tracks movement with a compact history. To try this version, [build from source](#build-and-test).
+
 ## Download and install
 
 [**Download OLEDTrim 0.4.2 for Apple silicon**](https://github.com/MakarovS96/OLEDTrim/releases/download/v0.4.2/OLEDTrim-0.4.2.zip) · [Release notes](https://github.com/MakarovS96/OLEDTrim/releases/tag/v0.4.2) · [All releases](https://github.com/MakarovS96/OLEDTrim/releases)
 
-The ZIP contains **OLEDTrim.app** (version 0.4.2, build 15). This update fixes a problem that could leave text outlines on screen after returning from Mission Control and closing a window. If you are upgrading from 0.3.x, select your external display and check the correction settings in the calibration wizard. You can also [build from source](#build-and-test).
+The published ZIP contains **OLEDTrim.app** (version 0.4.2, build 15). This update fixes a problem that could leave text outlines on screen after returning from Mission Control and closing a window. If you are upgrading from 0.3.x, select your external display and check the correction settings in the calibration wizard. You can also [build from source](#build-and-test).
 
 - Requires Apple silicon and macOS 14.4 or later.
 - Use an external display in extended desktop mode with rotation off. You can connect multiple displays and correct one at a time. The built-in screen is excluded.
@@ -66,7 +68,7 @@ Reset restores the display defaults and turns off split view. The original APT03
 
 ## Permissions and privacy
 
-Manage access in **System Settings → Privacy & Security → Screen & System Audio Recording**. Quit and reopen OLEDTrim if prompted, then turn correction on. The app reports success after the first frame is presented.
+Manage access in **System Settings → Privacy & Security → Screen & System Audio Recording**. Quit and reopen OLEDTrim if prompted, then turn correction on. In 0.5.0 the app reports success once the first capture has settled and the initial overlay update has been submitted to Core Animation.
 
 The macOS permission is broader than the selected display. OLEDTrim opens a single screen stream, excludes its own windows and requests no audio. Frames stay in memory on your Mac and are never saved or transmitted. Display settings and identifiers stay in local preferences.
 
@@ -74,7 +76,7 @@ Rebuilding the app changes its local signature. If macOS keeps requesting access
 
 ## Video, scrolling and limitations
 
-- Motion detection makes moving regions and neighboring tiles transparent, including during full-screen playback. Correction returns about 250 ms after motion stops. The first frame after a pause or sudden scene change can briefly show an old contour.
+- Motion detection makes moving regions and neighboring 32 × 32 blocks transparent, including during full-screen playback. Correction returns about 250 ms after motion stops. The first frame after a pause or sudden scene change can briefly show an old contour.
 - If a video turns black or stutters, stop correction from the menu bar to end capture. [Some apps restrict screen recording on macOS](https://support.apple.com/en-us/102618).
 - The filter targets SDR text. It also affects neutral edges in photos and interface elements. Turn it off for HDR or color-critical work. The utility leaves BetterDisplay, DDC settings and macOS font smoothing unchanged.
 - The transparent overlay sits above normal windows and below floating windows. Protected content, system menus, some games and full-screen windows may be unaffected. Screen sharing and screenshots can include the overlay.
@@ -82,17 +84,28 @@ Rebuilding the app changes its local signature. If macOS keeps requesting access
 
 ## How it works
 
-[ScreenCaptureKit](https://developer.apple.com/documentation/screencapturekit/sccontentfilter) excludes OLEDTrim and leaves pointer rendering to macOS. Each stream owns a Core Video texture cache that maps full-resolution Display P3 BGRA buffers to GPU textures. The app reuses the wrapped texture for a redraw of an unchanged frame. When a stream ends, its last GPU command keeps its input buffers alive until completion, then releases them independently of any new stream.
+### Live correction in 0.5.0
 
-The motion kernel compares every pixel in 32 × 32 tiles. A second kernel expands the motion mask by one surrounding tile. The correction kernel can then skip a moving pixel with one mask lookup. A delayed redraw restores correction even if the desktop stops sending frames. The app allows one overlay submission at a time and keeps only the newest pending frame.
+1. [ScreenCaptureKit](https://developer.apple.com/documentation/screencapturekit/sccontentfilter) excludes OLEDTrim and leaves the pointer to macOS. It delivers full-resolution Display P3 BGRA frames with a queue depth of three. Core Video maps each image to Metal. One job can run at a time. If a new frame arrives while the GPU is busy, only the latest pending image survives. Each job holds its input until the GPU finishes.
+2. Metal reads every new input at native resolution. For each 32 × 32 block it computes two position-sensitive 32-bit checksums of the RGB values and compares them to the last processed input. On a 4096 × 2560 display this history occupies 80 KiB. A full BGRA frame occupies 40 MiB. The latest image remains available for slider changes and a delayed redraw when capture goes idle.
+3. Changed blocks and their immediate neighbors stay transparent until the image has been stable for 250 ms. The GPU marks which stationary blocks contain correction pixels. The CPU reads one byte per block for layout. A change to the correction settings forces a new coverage check even on a still image.
+4. Each output tile covers up to 256 × 256 pixels. The renderer skips empty tiles, trims transparent margins to 32-pixel boundaries and reuses unchanged tiles. Each changed tile gets a new BGRA surface. Metal samples the original image in screen coordinates, including neighbors across tile edges. There is no downsampling or lossy image compression. Core Animation applies all replacements and removals together.
 
-When macOS hides the overlay, OLEDTrim detaches the old Metal layer and discards the previous image. On return from Mission Control, OLEDTrim stops the old capture stream and waits for a fresh frame from a new stream before restoring correction. The first pass is transparent while the filter rebuilds the motion mask. Stationary text becomes eligible for correction after 250 ms.
+The shader in `Sources/Trim.metal` checks saturation before interpolating in linear light. With both axes active it uses the relevant horizontal, vertical and diagonal neighbors for bilinear interpolation. The left half stays transparent in split view. The preview uses the same correction function on generated glyphs at the selected backing scale. For examples of panel differences, see [RTINGS on text clarity](https://www.rtings.com/monitor/tests/picture-quality/text-clarity).
 
-In **0.4.1**, a Metal compute kernel writes directly to the overlay and preview textures. This avoids starting a graphics render pass for every frame or calibration sample. Both paths use the same correction function and sample the center of each pixel. The previous rendering path remains available for render-only destinations. The app uses two output buffers and a capture queue of four frames, leaving a spare slot while the current, previous and newest pending inputs are in use.
+When macOS hides the overlay, OLEDTrim detaches the layer tree and discards pending frames. After Mission Control it stops the previous stream and starts a fresh one. The initial overlay stays transparent during the settling interval. Late GPU completions from the retired stream cannot repopulate it.
 
-The shader in `Sources/Trim.metal` checks saturation before interpolating in linear light. With both axes active it uses the relevant horizontal, vertical and diagonal neighbors for bilinear interpolation. The left half of the overlay stays transparent in split view. For real examples of panel differences, see [RTINGS on text clarity](https://www.rtings.com/monitor/tests/picture-quality/text-clarity).
+Memory use depends on how much of the screen needs correction. A dense page can occupy almost every tile, and Core Animation can briefly retain replaced surfaces. Checksums can collide. Slight channel changes can also keep an area transparent longer than the threshold used in 0.4.2. Scanning each new input keeps the detector independent of damage reports for any frames that were skipped.
 
-The preview uses the selected backing scale and the same shader on generated glyphs. Slider changes are coalesced, and stale results are discarded. A skipped presentation can be retried twice. New frames or settings supersede older retries.
+### Image comparison with 0.4.2
+
+On the same GPU, 416 generated frames and six text previews matched 0.4.2 byte for byte across all 93,292,280 BGRA bytes. The test reconstructs the output from the live tile surfaces, including transparent margins. It covers motion across tile edges, a single changed pixel, text removal, split view and settings changes on a still frame. This comparison covers the test inputs only.
+
+### Memory and timing in 0.5.0
+
+On an Apple M3 Max with a TYPEC display at 4096 × 2560, 2×, 120 Hz, the median physical footprint during a moving-text test fell from **225.1 MiB to 154.7 MiB** (31.3%). The test kept one text column stationary and moved the other at 30 Hz. Both modes ran for 18 seconds each with full-display correction, Y +0.14 pt and X 0. These are five `vmmap -summary` readings per mode in the same temporary comparison app. They exclude the separate WindowServer process and settings UI. Results depend on screen contents and system load.
+
+An offscreen test at the same resolution filled all 160 tiles with a dense pattern. With each new input, the median elapsed time was 0.708 ms for unchanged content, 0.512 ms with a moving 512-pixel strip and 0.418 ms for full-screen motion. The last case left no active output tiles. Recreating all 160 tiles after a pause took a median of 12.107 ms beyond the 250 ms hold. This can exceed one display interval at 120 Hz. The benchmark includes scanning, allocation and GPU writes, with capture and display compositing excluded.
 
 ### Memory and image quality in 0.4.1
 
@@ -146,19 +159,36 @@ bash Tools/check-lifecycle.sh
 bash Tools/check-login.sh
 bash Tools/check-package.sh
 bash Tools/benchmark.sh
-# Optional comparison against a separate copy of the 0.4.0 sources
-bash Tools/check-pixels.sh /path/to/OLEDTrim-0.4.0
+bash Tools/benchmark-tiles.sh
+# Optional comparison against a separate copy of the 0.4.2 sources
+bash Tools/check-pixels.sh /path/to/OLEDTrim-0.4.2
 ```
 
-- **Self-test** uses generated pixels to check direction, strength, both axes, motion, split view, protection of saturated colors, display exclusion and presentation retries.
+- **Self-test** uses generated pixels to check direction, strength, both axes, motion, split view, protection of saturated colors, display exclusion, cropped tiles and buffer lifetimes.
 - **Panel test** temporarily shows a transparent, click-through Metal layer. Connect exactly one eligible external display. The test checks geometry, presentation and teardown without opening a screen stream.
 - **Lifecycle tests** use isolated preferences and fake capture jobs to check selection, reconnection, settings migration, sleep, app restarts, permission errors, stop events, startup timeout and preview updates.
 - **Login tests** simulate the service and settings action. They leave real login items untouched.
 - **Package tests** build two temporary copies and check signature validity, clean updates, recovery from a failed replacement and refusal to overwrite unrelated paths.
 - **Pixel comparison** renders the same inputs in the reference and current source trees. It compares all four BGRA channels byte for byte, including transparent pixels, at 1× and 2×. It checks both shift directions, both axes together, split mode and the return to static text after motion.
-- **Benchmark** renders generated 4096 × 2560 frames with a +0.14 vertical shift at 2×. It reports GPU time with 0%, 50% and 100% of the image moving. Pass another source tree as an argument to compare renderer versions. Process peak RSS in this test excludes screen capture, WindowServer and the app UI.
+- **Tile benchmark** runs the live scanner and tile writer with synthetic frames. It reports elapsed time, GPU time and the allocation size of current surfaces. Capture, compositing and the settings UI are outside this test.
+- **Full-frame benchmark** (`Tools/benchmark.sh`) renders generated 4096 × 2560 frames with a +0.14 vertical shift at 2×. It reports GPU time with 0%, 50% and 100% of the image moving. Pass another source tree as an argument to compare renderer versions. Process peak RSS in this test excludes screen capture, WindowServer and the app UI.
 
 For a hardware check, unplug an active monitor while leaving a second one connected. Verify that the overlay disappears and the second screen remains untouched. Reconnect through another port and check that the chosen settings return. Repeat after manually stopping the filter and verify it stays off. Compare text and video on the physical panel.
+
+### Live comparison without replacing the installed app
+
+From a Git checkout containing commit `cea79bb` (0.4.2), build a temporary comparison app. Stop correction in the installed app and connect exactly one eligible external display. The probe requires existing Screen Recording access. Both modes use a vertical shift of +0.14 pt, no horizontal shift and full-display correction. Neither mode edits the installed profile.
+
+```sh
+app="$(bash Tools/build-comparison.sh)"
+probe="$app/Contents/MacOS/OLEDTrim"
+"$probe" --live-probe-reference --short
+"$probe" --live-probe --short
+```
+
+Each short run lasts 18 seconds. Use the PID printed at startup to sample `vmmap -summary` after `READY`. For a fixed background, start `bash Tools/check-mission-control.sh --samples` in another terminal before running the pair. Use `--moving-samples` for a stationary left column and a moving right column at 30 Hz. Both pages close after 45 seconds.
+
+For Mission Control, omit `--short` for a 65-second session and add `--comparison` to the check below. Use a fresh session for each check. The production app has no live probe entry point.
 
 ### Mission Control regression check
 
