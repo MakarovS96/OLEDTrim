@@ -468,12 +468,19 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
         feed?.update(value)
     }
 
+    static func captureInterval(for refresh: Int) -> CMTime {
+        // A second 1/120 throttle skipped refreshes on a 120 Hz display.
+        // At that rate let ScreenCaptureKit follow the display directly.
+        if refresh == 120 { return .zero }
+        return CMTime(value: 1, timescale: CMTimeScale(min(120, refresh)))
+    }
+
     private func makeCaptureConfiguration() -> SCStreamConfiguration {
         let config = SCStreamConfiguration()
         config.width = target.width
         config.height = target.height
         config.captureResolution = .best
-        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(min(120, target.refresh)))
+        config.minimumFrameInterval = Self.captureInterval(for: target.refresh)
         // One input can be in flight, one pending and one available to capture.
         config.queueDepth = 3
         config.showsCursor = false

@@ -4,13 +4,15 @@ OLEDTrim is an experimental menu bar app for Apple silicon Macs. It adjusts the 
 
 **This project was entirely vibe-coded with Codex.** The original Windows project is [oguz463/OLEDTextFix](https://github.com/oguz463/OLEDTextFix).
 
-**Development version 0.5.0 (build 18)** uses Swift and Metal. It scans changed parts of the screen, restores text sooner after scrolling and prepares large groups of correction tiles in parallel. To try this version, [build from source](#build-and-test).
+**OLEDTrim 0.5.0** stores corrections in small tiles and reuses them until that part of the screen changes. Text on a plain background regains correction sooner after scrolling. On 120 Hz displays, OLEDTrim now requests the fastest capture rate available.
 
 ## Download and install
 
-[**Download OLEDTrim 0.4.2 for Apple silicon**](https://github.com/MakarovS96/OLEDTrim/releases/download/v0.4.2/OLEDTrim-0.4.2.zip) · [Release notes](https://github.com/MakarovS96/OLEDTrim/releases/tag/v0.4.2) · [All releases](https://github.com/MakarovS96/OLEDTrim/releases)
+[**Download OLEDTrim 0.5.0 for Apple silicon**](https://github.com/MakarovS96/OLEDTrim/releases/download/v0.5.0/OLEDTrim-0.5.0.zip) · [Release notes](https://github.com/MakarovS96/OLEDTrim/releases/tag/v0.5.0) · [All releases](https://github.com/MakarovS96/OLEDTrim/releases)
 
-The published ZIP contains **OLEDTrim.app** (version 0.4.2, build 15). This update fixes a problem that could leave text outlines on screen after returning from Mission Control and closing a window. If you are upgrading from 0.3.x, select your external display and check the correction settings in the calibration wizard. You can also [build from source](#build-and-test).
+The ZIP contains **OLEDTrim.app** (version 0.5.0, build 19). If you are upgrading from 0.3.x, select your external display and check the correction settings in the calibration wizard. You can also [build from source](#build-and-test).
+
+ZIP SHA-256 `c983deb5e1d3c0e887f1d27990ca4d72c04dc5ba2dba4bbde9d2eff7d067473e`
 
 - Requires Apple silicon and macOS 14.4 or later.
 - Use an external display in extended desktop mode with rotation off. You can connect multiple displays and correct one at a time. The built-in screen is excluded.
@@ -80,7 +82,7 @@ Rebuilding the app changes its local signature. If macOS keeps requesting access
 - If a video turns black or stutters, stop correction from the menu bar to end capture. [Some apps restrict screen recording on macOS](https://support.apple.com/en-us/102618).
 - The filter targets SDR text. It also affects neutral edges in photos and interface elements. Turn it off for HDR or color-critical work. The utility leaves BetterDisplay, DDC settings and macOS font smoothing unchanged.
 - The transparent overlay sits above normal windows and below floating windows. Protected content, system menus, some games and full-screen windows may be unaffected. Screen sharing and screenshots can include the overlay.
-- The display refresh rate may exceed the capture rate. Capture requests up to 120 frames per second. Results depend on resolution, activity and GPU load. No preset guarantees a benefit on every panel.
+- On displays that report a maximum refresh rate of 120 Hz, OLEDTrim asks ScreenCaptureKit for its fastest available capture rate. On other displays the request stays capped at the lower of the reported refresh rate and 120 fps. The actual rate depends on screen activity, resolution and system load.
 
 ## How it works
 
@@ -131,6 +133,14 @@ The tester used a synthetic 3840 × 2160, 60 fps H.264 SDR clip on the same 120 
 Timing covers each fresh capture callback through tile layout and any layer submission. It excludes capture delivery and the physical display. In both final runs, all 3,059 checks with an input timestamp at least 200 ms into each segment found the moving video area clear of correction, with the separate caption still corrected. An earlier development run showed five nonempty samples around a capture restart. No such restart occurred during the two final runs.
 
 The first full-display update after pausing took 16.0–25.5 ms of processing across four pauses, down from 38.4–41.8 ms across two pauses with build 17. This one-time update can exceed a frame interval even when steady playback is fast. Measured from the pause command, the corrected layer was submitted after 272–285 ms. That interval includes the motion hold. In a separate test of six label changes on a black background, the median from text change to layer submission was 132 ms. Removal took 16 ms at the median.
+
+### 4K video at 120 fps in build 19
+
+The tester played a 3840 × 2160 SDR clip on a 120 Hz TYPEC display at 4096 × 2560 with an Apple M3 Max. In two short runs per setting, the filter received 106.8 fresh screen frames per second with a minimum interval of 1/120 s and 119.4 with [minimumFrameInterval](https://developer.apple.com/documentation/screencapturekit/scstreamconfiguration/minimumframeinterval) set to zero. The capture queue held up to three frames in both cases. OLEDTrim processed every complete frame it received.
+
+Those rates measure incoming screen images in an instrumented build. The video player runs independently. Neither measurement shows how many different frames reached the physical panel.
+
+In a separate check of the installed release, the player delivered 1,452 consecutive video samples across two full-screen passes of 6.1 seconds each with no gaps within either pass. OLEDTrim's median physical footprint was **170.55 MiB** during steady playback and **210.31 MiB** during pauses. The process peaked at **211.27 MiB**. These figures exclude the player and WindowServer. Memory use varies with the display, the amount of static content and the scene.
 
 ### Memory and image quality in 0.4.1
 

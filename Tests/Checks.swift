@@ -1,4 +1,5 @@
 import AppKit
+import CoreMedia
 import IOSurface
 import Metal
 import ScreenCaptureKit
@@ -132,6 +133,10 @@ private func checkAxes(_ gpu: Renderer) throws {
     func expect(_ result: Bool, _ reason: String) throws {
         if !result { throw Failure(reason) }
     }
+    try expect(Live.captureInterval(for: 60) == CMTime(value: 1, timescale: 60), "60 Hz capture interval")
+    try expect(Live.captureInterval(for: 120) == .zero, "Native capture at 120 Hz")
+    try expect(Live.captureInterval(for: 144) == CMTime(value: 1, timescale: 120), "120 fps cap above 120 Hz")
+
     var plan = CalibrationPlan()
     try expect(plan.step == .vertical && plan.selection == .init(), "Calibration did not start neutral")
     plan.choose(-14)
