@@ -4,15 +4,15 @@ OLEDTrim is an experimental menu bar app for Apple silicon Macs. It reduces colo
 
 **This project was entirely vibe-coded with Codex.** The original Windows project is [oguz463/OLEDTextFix](https://github.com/oguz463/OLEDTextFix).
 
-**Development version 0.6.0 (build 20)** supports simultaneous correction on multiple external displays. Each has its own switch and calibration. New displays start **off** with **both shifts at zero**. [Build from source](#build-and-test) to use these features.
+**OLEDTrim 0.6.0** can correct several external displays at once. Each display has its own switch and calibration. Recognized displays resume their last saved state when reconnected. New displays start **off** with **both shifts at zero**.
 
 ## Download and install
 
-[**Download OLEDTrim 0.5.0 for Apple silicon**](https://github.com/MakarovS96/OLEDTrim/releases/download/v0.5.0/OLEDTrim-0.5.0.zip) · [Release notes](https://github.com/MakarovS96/OLEDTrim/releases/tag/v0.5.0) · [All releases](https://github.com/MakarovS96/OLEDTrim/releases)
+[**Download OLEDTrim 0.6.0 for Apple silicon**](https://github.com/MakarovS96/OLEDTrim/releases/download/v0.6.0/OLEDTrim-0.6.0.zip) · [Release notes](https://github.com/MakarovS96/OLEDTrim/releases/tag/v0.6.0) · [All releases](https://github.com/MakarovS96/OLEDTrim/releases)
 
-The published ZIP contains **OLEDTrim.app** (version 0.5.0, build 19) and supports correction on one display at a time. The instructions below describe the development version.
+The ZIP contains **OLEDTrim.app** (version 0.6.0, build 20). You can also [build from source](#build-and-test).
 
-ZIP SHA-256 `c983deb5e1d3c0e887f1d27990ca4d72c04dc5ba2dba4bbde9d2eff7d067473e`
+ZIP SHA-256 `3faf78985fd78cebb076552f8c008c46b31ba297a380ed8d613166b8df22c760`
 
 - Requires Apple silicon and macOS 14.4 or later.
 - Use external displays in extended desktop mode with rotation off. OLEDTrim excludes the built-in screen.
@@ -106,6 +106,14 @@ The shader in `Sources/Trim.metal` checks saturation before interpolating in lin
 When macOS hides the overlay, OLEDTrim detaches the layer tree and discards pending frames. After Mission Control it stops the previous stream and starts a fresh one. The initial overlay stays transparent during the settling interval. Late GPU completions from the retired stream cannot repopulate it.
 
 Memory use depends on how much of the screen needs correction. A dense page can occupy almost every tile, and Core Animation can briefly retain replaced surfaces. Checksums can collide. Slight channel changes can also keep an area transparent longer than the threshold used in 0.4.2. If the system omits a changed region from an otherwise valid report, stale content may remain until the next full scan. The periodic check requires a fresh input frame.
+
+### Testing in 0.6.0
+
+Build 20 passed all 51 simulated lifecycle cases, including simultaneous correction, swapped display IDs, reconnecting through another port and restoring separate profiles. The live tests used one physical display. Simultaneous capture on multiple physical displays remains unverified.
+
+On a 4096 × 2560 TYPEC display at 120 Hz, the installed app restored the enabled profile, shift and right-half mode after quitting and reopening. After Mission Control, text alignment matched the original to the pixel. Closing the test windows left no residual pixels in the sampled areas.
+
+On an Apple M3 Max, OLEDTrim used a median of **182.17 MiB** during two short full-screen 4K 120 fps playback runs and **221.92 MiB** on pause. The process peaked at **222.64 MiB** between runs. These measurements exclude the player and WindowServer. Memory use varies with content and the number of enabled displays.
 
 ### Image comparison with 0.4.2
 
