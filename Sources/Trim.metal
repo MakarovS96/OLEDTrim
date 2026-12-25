@@ -149,28 +149,35 @@ kernel void scanBlocks(texture2d<float, access::read> source [[texture(0)]],
                        constant Options &o [[buffer(0)]],
                        device uint *remaining [[buffer(1)]],
                        device uint2 *history [[buffer(2)]],
+                       device const uchar *dirty [[buffer(3)]],
+                       constant uint &textHoldMS [[buffer(4)]],
                        uint2 group [[threadgroup_position_in_grid]],
                        uint2 tid [[thread_position_in_threadgroup]],
                        uint lane [[thread_index_in_threadgroup]]) {
     uint2 size(source.get_width(), source.get_height());
     uint i = group.y * ((size.x + 31) / 32) + group.x;
-    if (o.repeated) {
+    // Clean blocks keep advancing their timers without reading the source.
+    if (o.repeated || !dirty[i]) {
         if (lane == 0) remaining[i] -= min(remaining[i], o.elapsedMS);
         return;
     }
 
-    threadgroup atomic_uint first, second;
+    threadgroup atomic_uint first, second, plainCells;
     if (lane == 0) {
         atomic_store_explicit(&first, 0u, memory_order_relaxed);
         atomic_store_explicit(&second, 0u, memory_order_relaxed);
+        atomic_store_explicit(&plainCells, 0u, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint2 sums = 0;
+    uint3 low = 65535, high = 0;
     for (uint y = 0; y < 2; ++y) {
         for (uint x = 0; x < 2; ++x) {
             uint2 p = group * 32 + tid * 2 + uint2(x, y);
             if (all(p < size)) {
                 uint3 rgb = uint3(source.read(p).rgb * 65535.f + .5f);
+                low = min(low, rgb);
+                high = max(high, rgb);
                 uint value = rgb.r + 65537u * rgb.g + 16777619u * rgb.b;
                 uint position = lane * 4 + y * 2 + x + 1;
                 // Unweighted averages lose narrow strokes moving inside a block.
@@ -181,7 +188,12 @@ kernel void scanBlocks(texture2d<float, access::read> source [[texture(0)]],
         }
     }
     sums = simd_sum(sums);
+    // Require spatially uniform cells. A dark video gradient can have very
+    // little channel variation even though its neighboring pixels differ.
+    bool neutral = max3(high.r, high.g, high.b) - min3(high.r, high.g, high.b) <= 196u;
+    uint plain = simd_sum(uint(neutral && all(low == high)));
     if (simd_is_first()) {
+        atomic_fetch_add_explicit(&plainCells, plain, memory_order_relaxed);
         atomic_fetch_add_explicit(&first, sums.x, memory_order_relaxed);
         atomic_fetch_add_explicit(&second, sums.y, memory_order_relaxed);
     }
@@ -189,8 +201,17 @@ kernel void scanBlocks(texture2d<float, access::read> source [[texture(0)]],
     if (lane == 0) {
         uint2 next(atomic_load_explicit(&first, memory_order_relaxed),
                    atomic_load_explicit(&second, memory_order_relaxed));
-        if (o.elapsedMS == 0xffffffffu || any(next != history[i])) remaining[i] = o.holdMS;
-        else remaining[i] -= min(remaining[i], o.elapsedMS);
+        if (o.elapsedMS == 0xffffffffu) {
+            remaining[i] = o.holdMS;
+        } else {
+            uint age = remaining[i] - min(remaining[i], o.elapsedMS);
+            if (any(next != history[i])) {
+                bool text = atomic_load_explicit(&plainCells, memory_order_relaxed) >= 128;
+                // Never shorten a longer hold that is already in progress.
+                age = max(age, text ? textHoldMS : o.holdMS);
+            }
+            remaining[i] = age;
+        }
         history[i] = next;
     }
 }

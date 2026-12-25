@@ -24,6 +24,7 @@ struct Options {
 // Dispatches and draws share the same ordered Metal command queue.
 final class MotionMask {
     static let holdMS: UInt32 = 250
+    static let textHoldMS: UInt32 = 100
     static let tileSize = 32
     let groups: MTLSize
     let remaining: MTLBuffer

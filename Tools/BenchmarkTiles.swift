@@ -46,11 +46,13 @@ import Metal
         return ms
     }
 
-    func step(_ image: MTLTexture, after ms: UInt64, repeated: Bool = false) throws -> Sample {
+    func step(_ image: MTLTexture, after ms: UInt64, repeated: Bool = false,
+              dirtyRects: [CGRect]? = nil) throws -> Sample {
         nowMS += ms
         return try autoreleasepool {
             let start = DispatchTime.now().uptimeNanoseconds
-            var gpuMS = try finish(renderer.scan(image, options, repeated: repeated, nowMS: nowMS))
+            var gpuMS = try finish(renderer.scan(image, options, repeated: repeated,
+                                                dirtyRects: dirtyRects, nowMS: nowMS))
             let result = try renderer.render(image)
             if let command = result.command { gpuMS += try finish(command) }
             for patch in result.patches {
@@ -93,15 +95,16 @@ import Metal
 
         // Each phase ends on input A. Identical pixels in distinct input textures
         // must reuse the settled output, even without a repeated-frame hint.
-        for area in [0, width / 8, width] {
+        for (area, targeted) in [(0, false), (width / 8, false), (width / 8, true), (width, false)] {
             fill(b, movingWidth: area)
+            let damage = targeted ? [CGRect(x: 0, y: 0, width: area, height: height)] : nil
             var samples: [Sample] = []
             for i in 0..<132 {
                 let delta = UInt64((i+1)*1000/120 - i*1000/120)
-                let sample = try bench.step(i.isMultiple(of: 2) ? b : a, after: delta)
+                let sample = try bench.step(i.isMultiple(of: 2) ? b : a, after: delta, dirtyRects: damage)
                 if i >= 32 { samples.append(sample) }
             }
-            report("movingWidth=\(area)", samples)
+            report("movingWidth=\(area) targeted=\(targeted)", samples)
             if area == 0 {
                 guard samples.allSatisfy({ $0.patches == 0 && $0.active == settled.active })
                 else { throw Failure("Static output changed") }
@@ -119,7 +122,7 @@ import Metal
         for i in 0..<21 {
             let image = i.isMultiple(of: 2) ? a : b
             if i > 0 { _ = try bench.step(image, after: 8) }
-            let pending = try bench.step(image, after: hold - 1, repeated: true)
+            let pending = try bench.step(image, after: UInt64(MotionMask.textHoldMS) - 1, repeated: true)
             let restored = try bench.step(image, after: 1, repeated: true)
             let stable = try bench.step(image, after: 8, repeated: true)
             guard pending.active == 0, restored.active == settled.active, restored.patches == settled.active,

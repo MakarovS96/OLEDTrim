@@ -13,6 +13,10 @@ draw() {
     local mode=--render
     if [[ -f "$root/Sources/Tiles.swift" ]]; then
         inputs+=(-D TILED "$root/Sources/Tiles.swift")
+        if [[ "$2" == candidate ]] && grep -q 'dirtyRects:' "$root/Sources/Tiles.swift"; then
+            inputs+=(-D DAMAGE_HINTS)
+            checkDamage=true
+        fi
     fi
     # 0.4.0 used render passes. Later builds use the compute path for ordinary draws.
     if grep -q '\.shaderWrite' "$root/Sources/Renderer.swift"; then mode=--compute; fi
@@ -35,6 +39,7 @@ PLIST
     "$app/Contents/MacOS/CheckPixels" "$mode" > "$output.bgra"
     "$app/Contents/MacOS/CheckPixels" "$mode" --sparse > "$output-sparse.bgra"
 }
+checkDamage=false
 draw "$reference" reference
 draw "$candidate" candidate
 compare() {
@@ -50,3 +55,8 @@ compare() {
 }
 compare "" 71158920 "396 generated frames and six text previews"
 compare "-sparse" "$((529 * 523 * 4 * 20))" "20 sparse frames with seams, motion and setting changes"
+if [[ "$checkDamage" == true ]]; then
+    "$tmp/candidate.app/Contents/MacOS/CheckPixels" --compute --sparse --damage > "$tmp/damage.bgra"
+    cmp "$tmp/candidate-sparse.bgra" "$tmp/damage.bgra"
+    echo "PASS: targeted and full scans produced identical pixels on all 20 sparse frames"
+fi

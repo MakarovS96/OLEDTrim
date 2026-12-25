@@ -4,7 +4,7 @@ OLEDTrim is an experimental menu bar app for Apple silicon Macs. It adjusts the 
 
 **This project was entirely vibe-coded with Codex.** The original Windows project is [oguz463/OLEDTextFix](https://github.com/oguz463/OLEDTextFix).
 
-**Development version 0.5.0 (build 17)** uses Swift and Metal throughout. It stores the correction in cropped tiles and tracks movement with a compact history. To try this version, [build from source](#build-and-test).
+**Development version 0.5.0 (build 18)** uses Swift and Metal. It scans changed parts of the screen, restores text sooner after scrolling and prepares large groups of correction tiles in parallel. To try this version, [build from source](#build-and-test).
 
 ## Download and install
 
@@ -76,7 +76,7 @@ Rebuilding the app changes its local signature. If macOS keeps requesting access
 
 ## Video, scrolling and limitations
 
-- Motion detection makes moving regions and neighboring 32 × 32 blocks transparent, including during full-screen playback. Correction returns about 250 ms after motion stops. The first frame after a pause or sudden scene change can briefly show an old contour.
+- Motion detection clears the correction over moving regions and neighboring 32 × 32 blocks. After motion stops, text on a plain neutral background can regain correction after 100 ms. Detailed or colorful scenes and the first captured frame use 250 ms. A grayscale video can resemble text, and text over a photo can take longer. A sudden scene change can briefly show an old contour.
 - If a video turns black or stutters, stop correction from the menu bar to end capture. [Some apps restrict screen recording on macOS](https://support.apple.com/en-us/102618).
 - The filter targets SDR text. It also affects neutral edges in photos and interface elements. Turn it off for HDR or color-critical work. The utility leaves BetterDisplay, DDC settings and macOS font smoothing unchanged.
 - The transparent overlay sits above normal windows and below floating windows. Protected content, system menus, some games and full-screen windows may be unaffected. Screen sharing and screenshots can include the overlay.
@@ -87,25 +87,50 @@ Rebuilding the app changes its local signature. If macOS keeps requesting access
 ### Live correction in 0.5.0
 
 1. [ScreenCaptureKit](https://developer.apple.com/documentation/screencapturekit/sccontentfilter) excludes OLEDTrim and leaves the pointer to macOS. It delivers full-resolution Display P3 BGRA frames with a queue depth of three. Core Video maps each image to Metal. One job can run at a time. If a new frame arrives while the GPU is busy, only the latest pending image survives. Each job holds its input until the GPU finishes.
-2. Metal reads every new input at native resolution. For each 32 × 32 block it computes two position-sensitive 32-bit checksums of the RGB values and compares them to the last processed input. On a 4096 × 2560 display this history occupies 80 KiB. A full BGRA frame occupies 40 MiB. The latest image remains available for slider changes and a delayed redraw when capture goes idle.
-3. Changed blocks and their immediate neighbors stay transparent until the image has been stable for 250 ms. The GPU marks which stationary blocks contain correction pixels. The CPU reads one byte per block for layout. A change to the correction settings forces a new coverage check even on a still image.
-4. Each output tile covers up to 256 × 256 pixels. The renderer skips empty tiles, trims transparent margins to 32-pixel boundaries and reuses unchanged tiles. Each changed tile gets a new BGRA surface. Metal samples the original image in screen coordinates, including neighbors across tile edges. There is no downsampling or lossy image compression. Core Animation applies all replacements and removals together.
+2. ScreenCaptureKit supplies [changed rectangles](https://developer.apple.com/documentation/screencapturekit/scstreamframeinfo/dirtyrects) in pixels. OLEDTrim marks the 32 × 32 blocks they touch. Metal computes two position-sensitive 32-bit RGB checksums per marked block and compares them with the previous values. On a 4096 × 2560 display, the checksum history uses 80 KiB and the change map uses 10 KiB. The latest full-resolution BGRA image remains available for slider changes and delayed redraws.
+3. The first scan covers the entire image. OLEDTrim repeats the full check if the list is missing, empty, invalid or longer than 256 rectangles, or if a newer frame replaced an unprocessed input. It also checks the next fresh frame once a second has elapsed since the last full scan. Unchanged blocks still advance their timers. After capture goes idle, two scheduled redraws allow both delays to expire without another input frame.
+4. A changed block gets the shorter delay if at least half its 2 × 2 cells are flat and nearly neutral. A longer delay already in progress takes precedence. Moving blocks and their immediate neighbors remain transparent. The CPU reads one byte per block to find where correction is needed. A settings change forces a new coverage check.
+5. Each output tile covers up to 256 × 256 pixels. OLEDTrim skips empty tiles, trims transparent margins to 32-pixel boundaries and reuses unchanged tiles. Each replacement gets a fresh BGRA surface. Batches of 16 or more use up to four workers. A single Metal encoder writes the surfaces in screen coordinates, sampling across tile boundaries at native resolution. Core Animation applies replacements and removals together.
 
 The shader in `Sources/Trim.metal` checks saturation before interpolating in linear light. With both axes active it uses the relevant horizontal, vertical and diagonal neighbors for bilinear interpolation. The left half stays transparent in split view. The preview uses the same correction function on generated glyphs at the selected backing scale. For examples of panel differences, see [RTINGS on text clarity](https://www.rtings.com/monitor/tests/picture-quality/text-clarity).
 
 When macOS hides the overlay, OLEDTrim detaches the layer tree and discards pending frames. After Mission Control it stops the previous stream and starts a fresh one. The initial overlay stays transparent during the settling interval. Late GPU completions from the retired stream cannot repopulate it.
 
-Memory use depends on how much of the screen needs correction. A dense page can occupy almost every tile, and Core Animation can briefly retain replaced surfaces. Checksums can collide. Slight channel changes can also keep an area transparent longer than the threshold used in 0.4.2. Scanning each new input keeps the detector independent of damage reports for any frames that were skipped.
+Memory use depends on how much of the screen needs correction. A dense page can occupy almost every tile, and Core Animation can briefly retain replaced surfaces. Checksums can collide. Slight channel changes can also keep an area transparent longer than the threshold used in 0.4.2. If the system omits a changed region from an otherwise valid report, stale content may remain until the next full scan. The periodic check requires a fresh input frame.
 
 ### Image comparison with 0.4.2
 
-On the same GPU, 416 generated frames and six text previews matched 0.4.2 byte for byte across all 93,292,280 BGRA bytes. The test reconstructs the output from the live tile surfaces, including transparent margins. It covers motion across tile edges, a single changed pixel, text removal, split view and settings changes on a still frame. This comparison covers the test inputs only.
+On the same GPU, build 18 matched build 17 and 0.4.2 on 416 generated frames and six previews, across 93,292,280 BGRA bytes per comparison. The samples cover movement and fully settled output. They skip the 100–249 ms interval where the new text timing intentionally differs. The self-test checks both sides of each timer boundary.
+
+The pixel test also compares targeted and full scans on the same 20 sparse frames. It covers a one-pixel move, a four-tile seam, an incomplete corner tile, split view, settings changes and text removal. Both paths produced identical output, including transparent margins.
 
 ### Memory and timing in 0.5.0
 
-On an Apple M3 Max with a TYPEC display at 4096 × 2560, 2×, 120 Hz, the median physical footprint during a moving-text test fell from **225.1 MiB to 154.7 MiB** (31.3%). The test kept one text column stationary and moved the other at 30 Hz. Both modes ran for 18 seconds each with full-display correction, Y +0.14 pt and X 0. These are five `vmmap -summary` readings per mode in the same temporary comparison app. They exclude the separate WindowServer process and settings UI. Results depend on screen contents and system load.
+In the earlier comparison of 0.4.2 and 0.5.0 build 17, the median physical footprint during a moving-text test fell from **225.1 MiB to 154.7 MiB** (31.3%) on an Apple M3 Max with a TYPEC display at 4096 × 2560, 2×, 120 Hz. The test kept one text column stationary and moved the other at 30 Hz. Both modes ran for 18 seconds each with full-display correction, Y +0.14 pt and X 0. These are five `vmmap -summary` readings per mode in the same temporary comparison app. They exclude the separate WindowServer process and settings UI. Results depend on screen contents and system load.
 
-An offscreen test at the same resolution filled all 160 tiles with a dense pattern. With each new input, the median elapsed time was 0.708 ms for unchanged content, 0.512 ms with a moving 512-pixel strip and 0.418 ms for full-screen motion. The last case left no active output tiles. Recreating all 160 tiles after a pause took a median of 12.107 ms beyond the 250 ms hold. This can exceed one display interval at 120 Hz. The benchmark includes scanning, allocation and GPU writes, with capture and display compositing excluded.
+The following offscreen measurements on that Mac include scanning, allocation and GPU writes. They exclude capture, compositing and the motion hold. Each entry gives the median and 95th percentile in milliseconds.
+
+| Workload | Build 17 | Build 18 |
+| --- | ---: | ---: |
+| Recreate 160 tiles after motion, 21 trials | 12.389 / 15.575 | 5.715 / 6.268 |
+| Moving 512 px strip, 100 frames | 0.596 / 0.993 | 0.278 / 0.388 |
+| Full-screen motion, 100 frames | 0.415 / 0.518 | 0.431 / 0.566 |
+| Unchanged image submitted without change hints, 100 frames | 0.793 / 1.549 | 0.748 / 1.169 |
+
+The strip test gave build 18 the strip bounds. With the same bounds omitted, build 18 took 0.504 / 0.793 ms. The biggest gains came from localized updates and recreating many tiles. Full-screen motion showed a small increase in processing time. Actual playback also involves the player, screen capture and the compositor.
+
+### 4K60 playback on TYPEC
+
+The tester used a synthetic 3840 × 2160, 60 fps H.264 SDR clip on the same 120 Hz display. A temporary instrumented copy measured normal playback, resume and replay after seeking. The player decoded at native 4K and fit the picture into a window or a borderless panel covering the display. The two final runs produced 2,663 video samples with no gaps in the presentation timestamps within each playback segment. The local player did not report physical display drops.
+
+| Area | Build 17 median / p95 | Build 18 median / p95 | Median blocks checked in build 18 |
+| --- | ---: | ---: | ---: |
+| 1920 × 1080 window | 1.675 / 3.563 ms | 1.262 / 2.356 ms | 2,102 of 10,240 |
+| 4096 × 2304 video on the full display | 1.538 / 3.858 ms | 1.507 / 3.146 ms | 9,247 of 10,240 |
+
+Timing covers each fresh capture callback through tile layout and any layer submission. It excludes capture delivery and the physical display. In both final runs, all 3,059 checks with an input timestamp at least 200 ms into each segment found the moving video area clear of correction, with the separate caption still corrected. An earlier development run showed five nonempty samples around a capture restart. No such restart occurred during the two final runs.
+
+The first full-display update after pausing took 16.0–25.5 ms of processing across four pauses, down from 38.4–41.8 ms across two pauses with build 17. This one-time update can exceed a frame interval even when steady playback is fast. Measured from the pause command, the corrected layer was submitted after 272–285 ms. That interval includes the motion hold. In a separate test of six label changes on a black background, the median from text change to layer submission was 132 ms. Removal took 16 ms at the median.
 
 ### Memory and image quality in 0.4.1
 
@@ -164,7 +189,7 @@ bash Tools/benchmark-tiles.sh
 bash Tools/check-pixels.sh /path/to/OLEDTrim-0.4.2
 ```
 
-- **Self-test** uses generated pixels to check direction, strength, both axes, motion, split view, protection of saturated colors, display exclusion, cropped tiles and buffer lifetimes.
+- **Self-test** uses generated pixels to check direction, strength, both axes, motion, split view, protection of saturated colors, display exclusion, cropped tiles, damage fallback, the 100 and 250 ms thresholds and buffer lifetimes.
 - **Panel test** temporarily shows a transparent, click-through Metal layer. Connect exactly one eligible external display. The test checks geometry, presentation and teardown without opening a screen stream.
 - **Lifecycle tests** use isolated preferences and fake capture jobs to check selection, reconnection, settings migration, sleep, app restarts, permission errors, stop events, startup timeout and preview updates.
 - **Login tests** simulate the service and settings action. They leave real login items untouched.

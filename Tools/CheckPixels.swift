@@ -18,7 +18,18 @@ private final class TileReadback {
             command.waitUntilCompleted()
             if let error = command.error { throw error }
         }
+        #if DAMAGE_HINTS
+        // These three rectangles cover every edit in sparse(), including a
+        // one-pixel move, the four-tile seam and the partial bottom-right tile.
+        let dirty = CommandLine.arguments.contains("--damage") ? [
+            CGRect(x: 81, y: 83, width: 2, height: 1),
+            CGRect(x: 250, y: 250, width: 13, height: 13),
+            CGRect(x: source.width - 1, y: source.height - 1, width: 1, height: 1)
+        ] : nil
+        try finish(renderer.scan(source, options, repeated: false, dirtyRects: dirty, nowMS: nowMS))
+        #else
         try finish(renderer.scan(source, options, repeated: false, nowMS: nowMS))
+        #endif
         let update = try renderer.render(source)
         if let command = update.command { try finish(command) }
         for patch in update.patches { samples[patch.index] = patch.surface == nil ? nil : patch }
@@ -130,8 +141,9 @@ private final class TileReadback {
 
     static func exercise(_ gpu: Renderer, _ options: Options) throws {
         let w = Int(options.pixels)*257, h = Int(options.pixels)*67
-        // Warm-up, motion, two pauses straddling the 250 ms hold, and a return to the original input.
-        let steps: [(UInt64, Int)] = [(0,0),(0,0),(0,0),(249,0),(250,0),(266,1),(283,2),(532,2),(533,2),(601,0),(901,0)]
+        // Compare both policies during movement and after both have settled.
+        // The intentional 100–249 ms difference is covered in checkTiles().
+        let steps: [(UInt64, Int)] = [(0,0),(0,0),(0,0),(249,0),(250,0),(266,1),(283,2),(382,2),(533,2),(601,0),(901,0)]
         try sequence(gpu, width: w, height: h, inputs: [0, 1, 5].map { pattern(w, h, $0) },
                      steps: steps) { _ in options }
     }
@@ -160,8 +172,8 @@ private final class TileReadback {
         let inputs = [marks(81), marks(82), marks(82, corner: false), blank]
         let steps: [(UInt64, Int)] = [
             (0,0), (0,0), (0,0), (249,0), (250,0), (266,0), (282,0), (298,0), (314,0),
-            (330,1), (579,1), (580,1), (596,2), (846,2), (862,3), (1112,3),
-            (1128,0), (1377,0), (1378,0), (1394,0)
+            (330,1), (429,1), (580,1), (596,2), (846,2), (862,3), (1112,3),
+            (1128,0), (1227,0), (1378,0), (1394,0)
         ]
         try sequence(gpu, width: w, height: h, inputs: inputs, steps: steps) { index in
             Options(offset: index == 6 ? -0.22 : 0.14, pixels: 2,

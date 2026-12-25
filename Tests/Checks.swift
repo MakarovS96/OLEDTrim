@@ -252,7 +252,10 @@ private func checkAxes(_ gpu: Renderer) throws {
     print("PASS. Synthetic frames only. No capture.")
 }
 
-private func syntheticFrame(_ target: Target, lines: Bool = false, token: NSObject? = nil) throws -> CVPixelBuffer {
+private enum Backdrop { case plain, color, gradient }
+
+private func syntheticFrame(_ target: Target, lines: Bool = false, backdrop: Backdrop = .plain,
+                            token: NSObject? = nil) throws -> CVPixelBuffer {
     var pixelBuffer: CVPixelBuffer?
     let attrs: [String:Any] = [kCVPixelBufferMetalCompatibilityKey as String: true,
                                kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String:Any]]
@@ -267,7 +270,21 @@ private func syntheticFrame(_ target: Target, lines: Bool = false, token: NSObje
     if lines {
         // Horizontal edges on both sides of a 256-pixel boundary.
         guard target.width >= 320, target.height >= 288 else { throw Failure("Panel test needs 320 × 288 pixels") }
+        if backdrop != .plain {
+            // A dark grayscale ramp can look flat if only the overall
+            // channel spread of a 2 x 2 cell is considered.
+            for y in 224..<288 {
+                for x in 224..<288 {
+                    let gray = UInt32(20 + x % 16) * 0x010101
+                    let pixel: UInt32 = backdrop == .color ? 0xffff3030 : 0xff000000 | gray
+                    (base + y * pitch + 4 * x).storeBytes(of: pixel, as: UInt32.self)
+                }
+            }
+        }
         for y in stride(from: 240, through: 272, by: 8) {
+            if backdrop != .plain {
+                for row in [y-1, y+1] { memset(base + row * pitch + 224 * 4, 0, 64 * 4) }
+            }
             memset(base + y * pitch + 224 * 4, 255, 64 * 4)
         }
     }
@@ -289,10 +306,11 @@ private func checkTiles(_ gpu: Renderer) throws {
     let textures = try CaptureTextures(gpu.device)
     let tiles = try TileRenderer(gpu, width: target.width, height: target.height)
     let options = Options(offset: 0.14, pixels: 1, overlay: 1)
-    func step(_ frame: CVPixelBuffer, at ms: UInt64, repeated: Bool = false) throws -> [TilePatch] {
+    func step(_ frame: CVPixelBuffer, at ms: UInt64, repeated: Bool = false,
+              damage: [CGRect]? = nil) throws -> [TilePatch] {
         let (holder, source) = try textures.wrap(frame)
         defer { withExtendedLifetime(holder) {} }
-        try commitAndWait(tiles.scan(source, options, repeated: repeated, nowMS: ms))
+        try commitAndWait(tiles.scan(source, options, repeated: repeated, dirtyRects: damage, nowMS: ms))
         let result = try tiles.render(source)
         if let command = result.command { try commitAndWait(command) }
         return result.patches
@@ -311,6 +329,42 @@ private func checkTiles(_ gpu: Renderer) throws {
     guard Set(removed.map(\.index)) == Set(added.map(\.index)), removed.allSatisfy({ $0.surface == nil })
     else { throw Failure("Tile removals did not match the previous output") }
     print("PASS: four sparse correction tiles (\(bytes) bytes), stable reuse and removal")
+
+    let area = [CGRect(x: 224, y: 224, width: 64, height: 64)]
+    let textHold = UInt64(MotionMask.textHoldMS)
+    guard textHold == 100, hold == 250, try step(lines, at: 260, damage: area).isEmpty,
+          try step(lines, at: 260 + textHold - 1, repeated: true).isEmpty,
+          try step(lines, at: 260 + textHold, repeated: true).count == 4
+    else { throw Failure("Text did not settle at 100 ms across the four tile edges") }
+    for (time, background) in [(UInt64(400), Backdrop.color), (UInt64(680), .gradient)] {
+        let image = try syntheticFrame(target, lines: true, backdrop: background)
+        let hidden = try step(image, at: time, damage: area)
+        guard hidden.count == 4, hidden.allSatisfy({ $0.surface == nil }),
+              try step(image, at: time + hold - 1, repeated: true).isEmpty,
+              try step(image, at: time + hold, repeated: true).count == 4
+        else { throw Failure("Video hold ended early or failed to restore") }
+    }
+
+    let blockCount = 17 * 13
+    func scanned(_ rects: [CGRect]?, at time: UInt64) -> Int {
+        tiles.damage.update(rects, nowMS: time)
+        let bytes = tiles.damage.buffer.contents().assumingMemoryBound(to: UInt8.self)
+        return (0..<blockCount).reduce(0) { $0 + Int(bytes[$1]) }
+    }
+    let dot = CGRect(x: 512, y: 384, width: 1, height: 1)
+    let raw = dot.dictionaryRepresentation
+    guard DamageMap.rectangles([raw]) == [dot], DamageMap.rectangles([dot]) == [dot],
+          DamageMap.rectangles([raw, ["X": 0]] as [Any]) == nil,
+          DamageMap.rectangles(Array(repeating: raw, count: 257)) == nil
+    else { throw Failure("Incorrect capture metadata decoding") }
+    guard scanned(nil, at: 660) == blockCount, scanned(area, at: 661) == 4,
+          scanned([dot, dot], at: 662) == 1,
+          scanned([CGRect(x: 31.5, y: 31.5, width: 1, height: 1)], at: 663) == 4,
+          scanned([dot], at: 1660) == blockCount, scanned([], at: 1661) == blockCount,
+          scanned([dot, .null], at: 1662) == blockCount,
+          scanned([CGRect(x: -1, y: 0, width: 1, height: 1)], at: 1663) == blockCount
+    else { throw Failure("Bad partial, overlapping, clipped or fallback damage map") }
+    print("PASS: targeted blocks, safe full scans and adaptive 100/250 ms holds")
 }
 
 @MainActor private func events(_ seconds: Double) {
@@ -331,8 +385,8 @@ private func checkTiles(_ gpu: Renderer) throws {
     }
 }
 
-// The only frame containing ink is also the newest pending input. Its visible
-// tiles prove that it reached Metal and settled without another capture frame.
+// Coalescing must preserve changes introduced by a frame that never reached
+// Metal. The replacement carries a small damage list far from the text.
 @MainActor private func checkPending(_ feed: Feed, _ layer: CALayer, _ target: Target, _ blank: CVPixelBuffer) throws {
     weak var newest: NSObject?
     let first: MTLCommandBuffer = try feed.work.sync {
@@ -342,13 +396,16 @@ private func checkTiles(_ gpu: Renderer) throws {
         try autoreleasepool {
             let token = NSObject()
             dropped = token
-            feed.receive(try syntheticFrame(target, token: token)) { held.append($0) }
+            feed.receive(try syntheticFrame(target, lines: true, token: token)) { held.append($0) }
         }
         guard dropped != nil else { throw Failure("Second frame was not queued") }
         try autoreleasepool {
             let token = NSObject()
             newest = token
-            feed.receive(try syntheticFrame(target, lines: true, token: token)) { held.append($0) }
+            // The skipped pending capture already contained the lines. A
+            // missing full rescan would leave the newly visible text blank.
+            feed.receive(try syntheticFrame(target, lines: true, token: token),
+                         dirtyRects: [CGRect(x: 0, y: 0, width: 1, height: 1)]) { held.append($0) }
         }
         guard held.count == 1, dropped == nil, newest != nil else { throw Failure("Pending frame was not replaced") }
         return held[0]

@@ -154,12 +154,13 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
 
     // Accessed only on work. No queue of old frames and no previous image.
     private var latestFrame: CVPixelBuffer?
+    private var pendingRects: [CGRect]?
     private var freshInput = false
     private(set) var isDrawing = false
     private var redrawPending = false
     private var textures: CaptureTextures?
     private var tiles: TileRenderer?
-    private var settleDeadline: DispatchTime?
+    private var settleDeadlines: [UInt32: DispatchTime] = [:]
     private var options: Options
     private var confirmed = false
     private var confirmAfter: DispatchTime?
@@ -248,10 +249,11 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
     private func discardFrames() {
         dispatchPrecondition(condition: .onQueue(work))
         latestFrame = nil
+        pendingRects = nil
         freshInput = false
         textures = nil
         tiles = nil
-        settleDeadline = nil
+        settleDeadlines.removeAll()
         redrawPending = false
     }
 
@@ -308,7 +310,10 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
         case .stopped:
             return stoppedFrame()
         case .started, .complete:
-            if let frame = sample.imageBuffer { return receive(frame) }
+            if let frame = sample.imageBuffer {
+                let changes = status == .complete ? DamageMap.rectangles(entries.first?[.dirtyRects]) : nil
+                return receive(frame, dirtyRects: changes)
+            }
             // A start notification can arrive before the first image.
             if status == .started { return }
         default:
@@ -317,28 +322,32 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
         failFrame(Failure("macOS paused screen capture."))
     }
 
-    func receive(_ frame: CVPixelBuffer, submit: (MTLCommandBuffer) -> Void = { $0.commit() }) {
+    func receive(_ frame: CVPixelBuffer, dirtyRects: [CGRect]? = nil,
+                 submit: (MTLCommandBuffer) -> Void = { $0.commit() }) {
         dispatchPrecondition(condition: .onQueue(work))
         guard !stopped, canDraw else { return }
         guard CVPixelBufferGetWidth(frame) == target.width, CVPixelBufferGetHeight(frame) == target.height,
               CVPixelBufferGetPixelFormatType(frame) == kCVPixelFormatType_32BGRA else {
             return failFrame(Failure("The captured display size or pixel format changed."))
         }
+        // Each list only spans one capture interval. Replacing an unscanned
+        // frame loses that baseline, so check the entire newest image once.
+        pendingRects = freshInput ? nil : dirtyRects
         latestFrame = frame
         freshInput = true
         paint(submit: submit)
     }
 
-    // Capture can go idle as soon as a video pauses. Keep just one timer
-    // pending, and redraw once after the last change even without an idle frame.
-    private func scheduleSettle(_ deadline: DispatchTime) {
+    // One pending wake-up per hold duration, even during continuous capture.
+    // If the desktop goes idle, text and video can still settle independently.
+    private func scheduleSettle(_ delay: UInt32, at deadline: DispatchTime) {
         work.asyncAfter(deadline: deadline) { [weak self] in
-            guard let self, !self.stopped, self.canDraw, let latest = self.settleDeadline else { return }
+            guard let self, !self.stopped, self.canDraw, let latest = self.settleDeadlines[delay] else { return }
             if latest > .now() {
-                self.scheduleSettle(latest)
+                self.scheduleSettle(delay, at: latest)
                 return
             }
-            self.settleDeadline = nil
+            self.settleDeadlines[delay] = nil
             self.paint()
         }
     }
@@ -359,13 +368,18 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
             let input = try Input(buffer, cache)
             let now = DispatchTime.now()
             let cmd = try grid.scan(input.texture, options, repeated: !freshInput,
+                                    dirtyRects: pendingRects,
                                     nowMS: now.uptimeNanoseconds / 1_000_000)
             if freshInput {
                 freshInput = false
-                let deadline = now + .milliseconds(Int(MotionMask.holdMS))
-                if confirmAfter == nil { confirmAfter = deadline }
-                if settleDeadline == nil { scheduleSettle(deadline) }
-                settleDeadline = deadline
+                pendingRects = nil
+                if confirmAfter == nil { confirmAfter = now + .milliseconds(Int(MotionMask.holdMS)) }
+                for delay in [MotionMask.textHoldMS, MotionMask.holdMS] {
+                    let deadline = now + .milliseconds(Int(delay))
+                    if settleDeadlines.updateValue(deadline, forKey: delay) == nil {
+                        scheduleSettle(delay, at: deadline)
+                    }
+                }
             }
             let canConfirm = confirmAfter.map { now >= $0 } ?? false
             isDrawing = true
