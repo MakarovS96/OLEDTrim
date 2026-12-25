@@ -125,9 +125,7 @@ struct DisplayProfile: Codable, Equatable {
     }
 
     static func initial(for display: Target) -> Self {
-        var result = Self(name: display.name)
-        if display.isLegacyPanel { result.vertical = 0.14 }
-        return result
+        Self(name: display.name)
     }
 }
 
@@ -147,6 +145,9 @@ final class ProfileStore {
     var selected: String? { book.selected }
     var requireSelection: Bool { book.requireSelection }
     var current: DisplayProfile? { selected.flatMap { book.profiles[$0] } }
+    var enabledKeys: [String] { book.profiles.filter { $0.value.enabled }.keys.sorted() }
+
+    func profile(for key: String) -> DisplayProfile? { book.profiles[key] }
 
     init(_ defaults: UserDefaults) {
         self.defaults = defaults
@@ -165,8 +166,8 @@ final class ProfileStore {
     private static func legacyProfile(from defaults: UserDefaults) -> DisplayProfile? {
         let keys = ["enabled", "offset", "split", "reverse"]
         guard keys.contains(where: { defaults.object(forKey: $0) != nil }) else { return nil }
-        let storedShift = defaults.object(forKey: "offset") as? Double ?? 0.14
-        let shift = storedShift.isFinite && DisplayProfile.shiftRange.contains(storedShift) ? storedShift : 0.14
+        let storedShift = defaults.object(forKey: "offset") as? Double ?? 0
+        let shift = DisplayProfile.shiftRange.contains(storedShift) ? storedShift : 0
         let reverse = defaults.object(forKey: "reverse") as? Bool ?? (shift < 0)
         return DisplayProfile(name: "TYPEC", vertical: reverse ? -abs(shift) : abs(shift),
                               reverse: reverse, split: defaults.bool(forKey: "split"),
@@ -178,33 +179,36 @@ final class ProfileStore {
         key == book.legacyOwner || key == Self.unclaimed
     }
 
-    func select(_ display: Target) -> DisplayProfile {
-        guard let key = display.profileKey else { return .initial(for: display) }
-        if display.isLegacyPanel && book.legacyOwner == nil {
+    // Migrate the original single-display preferences even if the user is
+    // editing another monitor when the original panel reconnects.
+    func register(_ display: Target, key: String, migrateLegacy: Bool) -> DisplayProfile {
+        if display.isLegacyPanel && book.legacyOwner == nil && migrateLegacy {
             book.legacyOwner = key
-            if let prior = book.profiles.removeValue(forKey: Self.unclaimed) { book.profiles[key] = prior }
+            if let prior = book.profiles.removeValue(forKey: Self.unclaimed), book.profiles[key] == nil {
+                book.profiles[key] = prior
+            }
+            if selected == Self.unclaimed { book.selected = key }
+            save()
         }
-        book.selected = key
-        book.requireSelection = false
         var profile = book.profiles[key] ?? .initial(for: display)
         profile.name = display.name
-        update(profile)
+        if book.profiles[key] != profile { update(profile, for: key) }
         return profile
     }
 
-    func requireManualSelection(conflicting key: String?) {
-        if let key, var prior = book.profiles[key], prior.enabled {
-            prior.enabled = false
-            book.profiles[key] = prior
-            if usesLegacyDefaults(key) { defaults.set(false, forKey: "enabled") }
-        }
-        book.selected = nil
-        book.requireSelection = true
+    func select(_ key: String?) {
+        book.selected = key
+        book.requireSelection = key == nil
         save()
     }
 
-    func update(_ profile: DisplayProfile) {
-        guard let key = selected else { return }
+    func disable(_ key: String) {
+        guard var profile = book.profiles[key], profile.enabled else { return }
+        profile.enabled = false
+        update(profile, for: key)
+    }
+
+    func update(_ profile: DisplayProfile, for key: String) {
         book.profiles[key] = profile
         save()
         if usesLegacyDefaults(key) {
@@ -220,9 +224,6 @@ final class ProfileStore {
     }
 
     func disableAfterStartupFailure() {
-        if var profile = current {
-            profile.enabled = false
-            update(profile)
-        }
+        for key in enabledKeys { disable(key) }
     }
 }

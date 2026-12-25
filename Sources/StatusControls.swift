@@ -10,15 +10,6 @@ struct StatusControls: View {
     @ViewState private var isExpanded = true
     @ViewState private var showsPreview = false
 
-    private var correctionEnabled: Binding<Bool> {
-        Binding(
-            get: { session.isOn },
-            set: { enabled in
-                if enabled != session.isOn { session.toggle() }
-            }
-        )
-    }
-
     var body: some View {
         let limit = max(340, (NSScreen.main?.visibleFrame.height ?? 800) - 36)
         ViewThatFits(in: .vertical) {
@@ -33,55 +24,33 @@ struct StatusControls: View {
 
     private var panel: some View {
         VStack(alignment: .leading, spacing: 0) {
-            header
-            displayList
-            if !optionsAboveActions {
-                Divider().padding(.horizontal, 14).padding(.top, 5)
-            }
-            actions
-        }
-    }
-
-    private var optionsAboveActions: Bool {
-        isExpanded && session.target != nil && session.displays.last?.id == session.selectedDisplayID
-    }
-
-    private var header: some View {
-        VStack(spacing: 8) {
             HStack {
                 Text("OLEDTrim").font(.headline)
                 Spacer()
-                if session.paused {
-                    Button(session.toggleTitle, action: session.cancelResume).buttonStyle(.borderless)
-                } else {
-                    Text(session.shortStatus)
-                        .font(.caption).foregroundStyle(.secondary)
-                    Toggle("Live correction", isOn: correctionEnabled)
-                        .labelsHidden().toggleStyle(.switch).controlSize(.small)
-                        .disabled(!session.canToggle)
-                        .help(session.canToggle ? session.toggleTitle : session.displayHint)
-                }
+                Text(session.statusSummary).font(.callout).foregroundStyle(.secondary)
+            }.padding(.horizontal, 14).padding(.vertical, 11)
+            Divider().padding(.horizontal, 14)
+            heading("Displays")
+            if session.displays.isEmpty && session.waitingProfiles.isEmpty {
+                Text(session.displayHint).font(.callout).foregroundStyle(.secondary)
+                    .padding(.horizontal, 14).padding(.bottom, 8)
             }
-            ShiftControl(session: session, axis: .vertical, compact: true)
-            SessionMessages(session: session)
-            Divider()
-        }.padding(.horizontal, 14).padding(.top, 12)
-    }
-
-    @ViewBuilder
-    private var displayList: some View {
-        heading("Displays")
-        if session.target == nil {
-            Text(session.displayHint).font(.callout).foregroundStyle(.secondary)
-                .padding(.horizontal, 14).padding(.bottom, 8)
-        }
-        ForEach(session.displays) { screen in
-            let selected = session.selectedDisplayID == screen.id
-            displayRow(screen, selected: selected)
-            if selected && isExpanded { options }
-        }
-        if session.target == nil {
-            LoginToggle(login: login).padding(.horizontal, 14).padding(.vertical, 7)
+            ForEach(session.displays) { screen in
+                let selected = session.selectedDisplayID == screen.id
+                DisplayRow(session: session, screen: screen, expanded: selected && isExpanded) {
+                    if selected { isExpanded.toggle() }
+                    else { session.selectDisplay(screen.id) }
+                }
+                .padding(.horizontal, 14).padding(.vertical, 4)
+                if selected && isExpanded { options }
+            }
+            PendingDisplays(session: session).padding(.horizontal, 14)
+            if session.target == nil {
+                SessionMessages(session: session).padding(.horizontal, 14)
+            }
+            Divider().padding(.horizontal, 14).padding(.vertical, 7)
+            LoginToggle(login: login).padding(.horizontal, 14)
+            actions
         }
     }
 
@@ -108,48 +77,30 @@ struct StatusControls: View {
         }.buttonStyle(.plain)
     }
 
-    private func displayRow(_ screen: Target, selected: Bool) -> some View {
-        Button {
-            if selected { isExpanded.toggle() }
-            else { session.selectDisplay(screen.id) }
-        } label: {
-            HStack(spacing: 8) {
-                Image(systemName: "display").font(.system(size: 14))
-                    .foregroundStyle(selected ? Color.white : .secondary)
-                    .frame(width: 26, height: 26)
-                    .background(selected ? Color.blue : Color.primary.opacity(0.13), in: Circle())
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(session.displayTitle(screen)).lineLimit(1).truncationMode(.middle)
-                    if selected {
-                        Text(session.displayDetails).font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-                Spacer(minLength: 0)
-                if selected {
-                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            }.frame(minHeight: 32).padding(.horizontal, 14).padding(.vertical, 3)
-                .contentShape(Rectangle())
-        }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
-    }
-
     private var options: some View {
         VStack(alignment: .leading, spacing: 0) {
+            VStack(spacing: 8) {
+                SessionMessages(session: session)
+                ShiftControl(session: session, axis: .vertical, compact: true)
+                ShiftControl(session: session, axis: .horizontal, compact: true)
+                if session.zeroShift {
+                    Text("Choose a preset or adjust a slider to see a change.")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }.padding(.horizontal, 14).padding(.top, 10)
             heading("Panel preset")
             ForEach(PanelPreset.allCases, id: \.self) { preset in
                 presetRow(preset)
             }
             Divider().padding(.horizontal, 6).padding(.vertical, 7)
             VStack(spacing: 8) {
-                ShiftControl(session: session, axis: .horizontal, compact: true)
                 HStack {
                     Text("Right half only")
                     Spacer()
                     Toggle("Right half only", isOn: $session.split)
                         .labelsHidden().toggleStyle(.switch).controlSize(.small)
                 }
-                LoginToggle(login: login)
                 HStack {
                     Button(showsPreview ? "Hide Preview" : "Show Preview") { showsPreview.toggle() }
                     Spacer()

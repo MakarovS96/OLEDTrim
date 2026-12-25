@@ -15,15 +15,19 @@ extension Session {
     }
 
     var statusSymbol: String {
-        if paused { return "pause.circle" }
-        if busy { return "ellipsis.circle" }
-        if !running { return "circle.dotted" }
-        return split ? "circle.righthalf.filled" : "circle.inset.filled"
+        if runningCount > 0 {
+            return capturesInSplitView ? "circle.righthalf.filled" : "circle.inset.filled"
+        }
+        if activeCount > 0 { return "ellipsis.circle" }
+        if !waitingProfiles.isEmpty || displays.contains(where: isOn) { return "pause.circle" }
+        return "circle.dotted"
     }
 
-    var shortStatus: String {
-        if busy { return "Starting…" }
-        return running ? "On" : "Off"
+    var statusSummary: String {
+        if activeCount > runningCount { return "Starting…" }
+        if displays.isEmpty { return "No active displays" }
+        if displays.count == 1, let screen = displays.first { return stateTitle(screen) }
+        return "\(runningCount) of \(displays.count) on"
     }
 
     var statusText: String {
@@ -45,48 +49,83 @@ extension Session {
         return "Connect an external display"
     }
 
-    func displayTitle(_ screen: Target) -> String {
-        let matches = displays.filter { $0.name == screen.name }
-        guard matches.count > 1, let index = matches.firstIndex(where: { $0.id == screen.id }) else {
-            return screen.name
-        }
-        return "\(screen.name) (\(index + 1))"
-    }
+    var zeroShift: Bool { target != nil && horizontalShift == 0 && verticalShift == 0 }
 
-    var displayDetails: String {
-        guard let screen = target else {
-            return displays.isEmpty ? "Use an extended desktop" : "Choose an external display"
-        }
+    func displayDetails(_ screen: Target) -> String {
         let scale = String(format: "%g×", Double(screen.scale))
-        return "\(Int(screen.frame.width)) × \(Int(screen.frame.height))  ·  \(scale)  ·  \(screen.refresh) Hz"
+        return "\(Int(screen.frame.width))×\(Int(screen.frame.height)) · \(scale) · \(screen.refresh) Hz"
     }
 }
 
-private struct DisplayMenu: View {
+// The switch operates on this row's display, without moving the editor.
+struct DisplayRow: View {
+    @ObservedObject var session: Session
+    let screen: Target
+    var expanded: Bool? = nil
+    let select: () -> Void
+
+    private var selected: Bool { session.selectedDisplayID == screen.id }
+
+    private var enabled: Binding<Bool> {
+        Binding(get: { session.isOn(screen) }, set: { value in
+            if value != session.isOn(screen) { session.toggle(screen) }
+        })
+    }
+
+    var body: some View {
+        let name = session.displayTitle(screen)
+        let state = session.stateTitle(screen)
+        HStack(spacing: 10) {
+            Button(action: select) {
+                HStack(spacing: 9) {
+                    Image(systemName: "display")
+                        .font(.system(size: 14))
+                        .foregroundStyle(selected ? Color.white : .secondary)
+                        .frame(width: 28, height: 28)
+                        .background(selected ? Color.blue : Color.primary.opacity(0.10), in: Circle())
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(name).fontWeight(selected ? .semibold : .regular)
+                            .lineLimit(1).truncationMode(.middle)
+                        Text(state + " · " + session.displayDetails(screen))
+                            .font(.caption).foregroundStyle(.secondary)
+                            .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 0)
+                    if let expanded {
+                        Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                .frame(minHeight: 36).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Adjust " + name)
+            .accessibilityAddTraits(selected ? .isSelected : [])
+
+            Toggle("Correction for " + name, isOn: enabled)
+                .labelsHidden().toggleStyle(.switch).controlSize(.small)
+                .disabled(!session.canToggle(screen))
+                .help((enabled.wrappedValue ? "Stop correction on " : "Enable correction on ") + name)
+        }
+    }
+}
+
+struct PendingDisplays: View {
     @ObservedObject var session: Session
 
     var body: some View {
-        let title = session.target.map(session.displayTitle) ?? session.displayHint
-        VStack(alignment: .trailing, spacing: 4) {
-            Menu(title) {
-                ForEach(session.displays) { screen in
-                    Button {
-                        session.selectDisplay(screen.id)
-                    } label: {
-                        let detail = session.displayTitle(screen) + "  ·  \(Int(screen.frame.width)) × \(Int(screen.frame.height))"
-                        if session.selectedDisplayID == screen.id {
-                            Label(detail, systemImage: "checkmark")
-                        } else {
-                            Text(detail)
-                        }
-                    }
+        ForEach(session.waitingProfiles, id: \.key) { entry in
+            HStack(spacing: 8) {
+                Image(systemName: "pause.circle").foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(entry.name).lineLimit(1).truncationMode(.middle)
+                    Text("Waiting to resume").font(.caption).foregroundStyle(.secondary)
                 }
-            }
-            .lineLimit(1).truncationMode(.middle)
-            .disabled(session.displays.isEmpty)
-            .accessibilityLabel("Display").accessibilityValue(title)
-            .help(title)
-            Text(session.displayDetails).font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+                Button("Cancel") { session.cancelResume(for: entry.key) }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("Cancel auto-resume for " + entry.name)
+            }.padding(.vertical, 4)
         }
     }
 }
@@ -209,6 +248,8 @@ private struct Tuning: View {
     let login: LoginItem
 
     private var hint: String {
+        if session.target == nil { return "Select a connected display to adjust its settings." }
+        if session.zeroShift { return "Both shifts are zero. Choose a preset, adjust a slider or calibrate this display." }
         switch session.preset {
         case .qdOLED: return "Vertical correction for pink or green edges."
         case .woled: return "Experimental horizontal correction. Check against the original."
@@ -266,12 +307,13 @@ private struct CorrectionStatus: View {
             Circle().fill(indicatorColor)
                 .frame(width: 8, height: 8)
             VStack(alignment: .leading, spacing: 4) {
-                Text(session.statusText).font(.headline)
+                Text(session.target.map { session.displayTitle($0) + " · " + session.statusText } ?? session.statusText)
+                    .font(.headline).lineLimit(1).truncationMode(.middle)
                 Text(detail).font(.callout).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 4)
-            Button(session.toggleTitle, action: session.paused ? session.cancelResume : session.toggle)
+            Button(session.toggleTitle) { session.paused ? session.cancelResume() : session.toggle() }
                 .buttonStyle(.borderedProminent).controlSize(.large)
                 .disabled(!session.canToggle && !session.paused)
         }
@@ -280,7 +322,7 @@ private struct CorrectionStatus: View {
     private var detail: String {
         if session.waitingForDisplay { return "Correction resumes when the display reconnects." }
         if session.paused { return "Cancel auto-resume to keep correction off." }
-        if session.target == nil { return session.displayHint }
+        if session.target == nil { return session.displays.isEmpty ? session.displayHint : "Click a display name to edit its settings." }
         if session.engaged { return "Frames stay on this Mac. Moving content is skipped." }
         return "Only live correction requires Screen Recording access."
     }
@@ -309,11 +351,24 @@ struct Controls: View {
                 Label("OLEDTrim", systemImage: "display")
                     .font(.system(size: 20, weight: .semibold))
                 Spacer()
-                DisplayMenu(session: session).frame(width: 286)
+                Text(session.statusSummary).foregroundStyle(.secondary)
             }.padding(.horizontal, 26).padding(.vertical, 16)
             Divider()
             ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 12) {
+                    if !session.displays.isEmpty {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 284), spacing: 10)], spacing: 8) {
+                            ForEach(session.displays) { screen in
+                                DisplayRow(session: session, screen: screen) {
+                                    session.selectDisplay(screen.id)
+                                }
+                                .padding(.horizontal, 12).padding(.vertical, 7)
+                                .background(session.selectedDisplayID == screen.id ? Color.blue.opacity(0.12) : Palette.panel,
+                                            in: RoundedRectangle(cornerRadius: 12))
+                            }
+                        }
+                    }
+                    PendingDisplays(session: session)
                     SessionMessages(session: session)
                     SamplePair(original: session.original, corrected: session.preview)
                     HStack {
@@ -328,7 +383,7 @@ struct Controls: View {
                     }
                     Tuning(session: session, login: login)
                         .background(Palette.panel, in: RoundedRectangle(cornerRadius: 16))
-                }.frame(width: 620).padding(.vertical, 16)
+                }.frame(width: 620).padding(.vertical, 12)
             }
             Divider()
             CorrectionStatus(session: session).padding(.horizontal, 26).padding(.vertical, 16)

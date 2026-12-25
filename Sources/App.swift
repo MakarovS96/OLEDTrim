@@ -8,8 +8,6 @@ import SwiftUI
     let shortcuts = NSMenu()
     private var resumeTask: Task<Void, Never>?
     private var quitting = false
-    private let switchItem = NSMenuItem(title: "Enable Correction", action: #selector(toggle), keyEquivalent: "")
-    private let cancelItem = NSMenuItem(title: "Cancel Auto-Resume", action: #selector(cancelResume), keyEquivalent: "")
     private var session: Session!
     private let login = LoginItem()
     private var displayTimer: Timer?
@@ -81,13 +79,6 @@ import SwiftUI
         popover.animates = false
 
         shortcuts.autoenablesItems = false
-        shortcuts.addItem(withTitle: "Show OLEDTrim", action: #selector(show), keyEquivalent: "").target = self
-        switchItem.target = self
-        shortcuts.addItem(switchItem)
-        cancelItem.target = self
-        shortcuts.addItem(cancelItem)
-        shortcuts.addItem(.separator())
-        shortcuts.addItem(withTitle: "Quit OLEDTrim", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
 
         // Keeping status.menu set would take over both mouse buttons.
         if let button = status.button {
@@ -142,6 +133,7 @@ import SwiftUI
         login.refresh()
         if secondary {
             popover.close()
+            rebuildShortcuts()
             shortcuts.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.minY - 4), in: sender)
         } else if popover.isShown {
             popover.close()
@@ -182,27 +174,47 @@ import SwiftUI
     func syncStatus() {
         // Capture excludes our own windows. Keep settings above Glass only
         // while starting or running so it cannot paint over the preview.
-        let level: NSWindow.Level = session.engaged ? .floating : .normal
+        let level: NSWindow.Level = session.activeCount > 0 ? .floating : .normal
         if window.level != level { window.level = level }
 
-        // While disconnected, cancelling auto-resume has its own menu item.
-        switchItem.title = session.waitingForDisplay ? "Enable Correction" : session.toggleTitle
-        switchItem.isEnabled = session.canToggle
-        cancelItem.isHidden = !session.waitingForDisplay
-
-        let detail = session.running && session.split ? "Right half only" : session.statusText
-        let name = session.selectedDisplayName.map { " · " + $0 } ?? ""
         status.button?.image = NSImage(systemSymbolName: session.statusSymbol, accessibilityDescription: "OLEDTrim")
-        status.button?.toolTip = "OLEDTrim" + name + " · " + detail
+        let rows = session.displays.map { session.displayTitle($0) + " · " + session.stateTitle($0) }
+        status.button?.toolTip = (["OLEDTrim"] + (rows.isEmpty ? [session.displayHint] : rows)).joined(separator: "\n")
     }
 
-    @objc func cancelResume() {
-        session.cancelResume()
+    private func rebuildShortcuts() {
+        session.checkDisplay()
+        shortcuts.removeAllItems()
+        shortcuts.addItem(withTitle: "Show OLEDTrim", action: #selector(show), keyEquivalent: "").target = self
+        for screen in session.displays {
+            let verb = session.isOn(screen) ? "Stop Correction" : "Enable Correction"
+            let title = verb + " · " + session.displayTitle(screen)
+            let item = shortcuts.addItem(withTitle: title, action: #selector(toggleDisplay(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = screen
+            item.isEnabled = session.canToggle(screen)
+        }
+        for entry in session.waitingProfiles {
+            let item = shortcuts.addItem(withTitle: "Cancel Auto-Resume · " + entry.name,
+                                         action: #selector(cancelResume(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = entry.key
+        }
+        shortcuts.addItem(.separator())
+        shortcuts.addItem(withTitle: "Quit OLEDTrim", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
     }
 
-    @objc func toggle() {
-        session.toggle()
-        if session.permissionMissing { show() }
+    @objc private func cancelResume(_ sender: NSMenuItem) {
+        if let key = sender.representedObject as? String { session.cancelResume(for: key) }
+    }
+
+    @objc private func toggleDisplay(_ sender: NSMenuItem) {
+        guard let screen = sender.representedObject as? Target else { return }
+        session.toggle(screen)
+        if session.permissionMissing(for: screen) {
+            session.selectDisplay(screen.id)
+            show()
+        }
     }
 
     @objc func screenChanged() {

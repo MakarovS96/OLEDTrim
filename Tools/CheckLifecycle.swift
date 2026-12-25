@@ -125,13 +125,27 @@ import ScreenCaptureKit
         return (session, job)
     }
 
-    func started(_ session: Session) async throws -> StubJob {
-        guard let job = jobs.last else { throw Failure("No capture job created") }
-        try await eventually("Waiting for a fake first frame") { job.report != nil }
-        try check(session.busy && !session.running, "Marked running before first frame")
+    // Job creation order can differ from selection and first-frame delivery order.
+    func pending(on screen: Target) async throws -> StubJob {
+        let live = jobs.filter { $0.target.id == screen.id && $0.stops == 0 }
+        guard live.count == 1, let job = live.first, job.target == screen else {
+            throw Failure("Expected one active job on display \(screen.id), found \(live.count)")
+        }
+        try await eventually("Missing callback for display \(screen.id)") { job.report != nil }
+        try check(!job.ready, "Expected an undelivered first frame on display \(screen.id)")
+        return job
+    }
+
+    func started(_ session: Session, on screen: Target? = nil) async throws -> StubJob {
+        guard let target = screen ?? session.target else { throw Failure("No capture target") }
+        let job = try await pending(on: target)
+        let selected = target == session.target
+        try check(session.isOn(target) && !session.isRunning(target), "Incorrect state before first frame")
+        if selected { try check(session.busy && !session.running, "Marked running before first frame") }
         job.deliver()
-        try check(session.running && !session.busy && session.isOn, "First frame did not enable filter")
-        if job.target.isLegacyPanel && !session.temporaryDisplay {
+        try check(session.isRunning(target) && session.isOn(target), "First frame did not enable filter")
+        if selected { try check(session.running && !session.busy && session.isOn, "Selected status did not update") }
+        if selected && job.target.isLegacyPanel && !session.temporaryDisplay {
             try check(enabled, "First frame did not persist ON for legacy panel")
         }
         return job
@@ -215,19 +229,21 @@ private func check(_ ok: Bool, _ reason: String, line: Int = #line) throws {
                 let first = try await f.started(session)
                 session.calibrationTarget = a
                 session.selectDisplay(b.id)
-                try check(first.stops == 1 && session.target == b && session.calibrationTarget == nil && !session.isOn &&
+                try check(first.stops == 0 && session.isRunning(a) && session.target == b &&
+                          session.calibrationTarget == nil && !session.isOn &&
                           !session.split && session.verticalShift == 0 && session.horizontalShift == 0, "Profile bleed into B")
                 session.setPreset(.woled)
                 session.selectDisplay(a.id)
-                let resumed = try await f.started(session)
-                try check(resumed.options.horizontal == -0.09 && resumed.options.offset == 0.21 &&
-                          resumed.options.split == 1 && f.prompts == [true, false], "Lost A on explicit return")
+                try check(session.running && first.stops == 0 && f.jobs.count == 1 && f.prompts == [true] &&
+                          first.options.horizontal == -0.09 && first.options.offset == 0.21 &&
+                          first.options.split == 1, "Selecting B interrupted A or changed its settings")
                 session.suspend()
+                try check(first.stops == 1 && session.activeCount == 0, "Suspension left A running")
                 // The first listed panel and the old display ID now refer to B.
                 f.display = Fixture.monitor(10, serial: 91)
                 f.others = []
                 session = f.launch()
-                try check(session.waitingForDisplay && !session.engaged && f.jobs.count == 2, "ID reuse started B")
+                try check(session.waitingForDisplay && !session.engaged && f.jobs.count == 1, "ID reuse started B")
                 let moved = Fixture.monitor(99, serial: 90, scale: 2)
                 f.others = [moved]
                 session.checkDisplay()
@@ -235,8 +251,8 @@ private func check(_ ok: Bool, _ reason: String, line: Int = #line) throws {
                 let restored = try await f.started(session)
                 try check(restored.target == moved && restored.target.width == 3024 && restored.target.height == 1964 &&
                           restored.options.pixels == 2 && restored.options.horizontal == -0.09 &&
-                          restored.options.offset == 0.21 && restored.options.split == 1 && f.jobs.count == 3 &&
-                          f.prompts == [true, false, false], "Failed to follow A across port and resolution change")
+                          restored.options.offset == 0.21 && restored.options.split == 1 && f.jobs.count == 2 &&
+                          f.prompts == [true, false], "Failed to follow A across port and resolution change")
                 session.toggle()
                 session.selectDisplay(10)
                 try check(session.preset == .woled && session.horizontalShift == 0.10 &&
@@ -269,7 +285,7 @@ private func check(_ ok: Bool, _ reason: String, line: Int = #line) throws {
                 let another = Fixture.monitor(52, serial: 91, vendor: 1556, model: 802)
                 f.others.append(another)
                 session.selectDisplay(another.id)
-                try check(!session.isOn && !session.split && session.verticalShift == 0.14 &&
+                try check(!session.isOn && !session.split && session.verticalShift == 0 &&
                           session.horizontalShift == 0, "A second APT0322 inherited the first panel's settings")
             }
 
@@ -380,27 +396,417 @@ private func check(_ ok: Bool, _ reason: String, line: Int = #line) throws {
                           "Ambiguity either left silent ON or erased calibration")
             }
 
-            try await test("unconfirmed stop on a still-connected panel before manual switch") { f in
+            try await test("delayed terminal frame stops only the original display after selection changes") { f in
                 let a = Fixture.monitor(10, serial: 90), b = Fixture.monitor(11, serial: 91)
                 f.display = a
                 f.others = [b]
                 let session = f.launch()
                 session.selectDisplay(a.id)
+                session.toggle(b)
+                let other = try await f.started(session, on: b)
                 session.setPreset(.qdOLED)
                 session.toggle()
                 let job = try await f.started(session)
                 let feed = job.attachFeed(gpu)
                 feed.work.sync { feed.stoppedFrame() }
                 session.selectDisplay(b.id)
+                try check(job.stops == 0 && session.running && session.activeCount == 2,
+                          "Selecting B stopped A before its pending stop was resolved")
+                try await eventually("Terminal frame left background capture running", timeout: 2) { job.stops == 1 }
+                try check(!session.isOn(a) && session.target == b && session.running && session.notice.isEmpty &&
+                          session.activeCount == 1 && other.stops == 0, "A's delayed failure affected B")
                 session.selectDisplay(a.id)
-                try check(job.stops == 1 && f.jobs.count == 1 && !session.isOn, "Switching displays lost a stop")
+                try check(job.stops == 1 && f.jobs.count == 2 && !session.isOn, "Switching displays lost a stop")
+                session.toggle(b)
+            }
+
+            // MARK: - Concurrent captures
+
+            try await test("per-display controls work without selecting a display") { f in
+                let a = Fixture.screen, b = Fixture.monitor(10, serial: 90)
+                f.others = [b]
+                let session = f.launch()
+                session.toggle(a)
+                session.toggle(b)
+                try check(session.target == nil && !session.canToggle && !session.engaged &&
+                          session.activeCount == 2 && session.runningCount == 0 && session.isOn(a) && session.isOn(b),
+                          "Starting individual displays changed the selection or lost a pending job")
+                let first = try await f.pending(on: a)
+                let second = try await f.started(session, on: b)
+                try check(!session.isRunning(a) && session.isRunning(b) && session.runningCount == 1 && !f.enabled,
+                          "B's first frame confirmed A")
+                first.deliver()
+                try check(session.isRunning(a) && session.isRunning(b) && f.enabled &&
+                          session.runningCount == 2 && session.activeCount == 2 && session.target == nil,
+                          "Out-of-order first frames lost a display")
+                session.selectDisplay(b.id)
+                session.toggle(a)
+                first.deliver()
+                try check(!session.isOn(a) && !f.enabled && first.stops == 1 && session.running &&
+                          session.target == b && session.activeCount == 1 && second.stops == 0, "Stopping A affected B")
+                session.toggle()
+                try check(session.activeCount == 0 && !session.isOn(b) && second.stops == 1 && f.jobs.count == 2,
+                          "Selected toggle failed to release the last stream")
+            }
+
+            try await test("live settings, split and scale stay on their own displays") { f in
+                let a = Fixture.screen, b = Fixture.monitor(10, serial: 90), c = Fixture.monitor(11, serial: 91)
+                f.others = [b]
+                let session = f.launch()
+                session.selectDisplay(a.id)
+                session.applyCalibration(horizontal: 0.07, vertical: -0.19)
+                session.split = true
+                session.toggle()
+                let first = try await f.started(session)
+                session.toggle(b)
+                let second = try await f.started(session, on: b)
+                session.selectDisplay(b.id)
+                session.applyCalibration(horizontal: -0.08, vertical: 0.22)
+                try check(first.options.pixels == 2 && first.options.horizontal == 0.07 &&
+                          first.options.offset == -0.19 && first.options.split == 1 &&
+                          second.options.pixels == 1 && second.options.horizontal == -0.08 &&
+                          second.options.offset == 0.22 && second.options.split == 0, "Live settings crossed displays")
+                f.others.append(c)
+                session.checkDisplay()
+                session.selectDisplay(c.id)
+                try check(!session.isOn && session.capturesInSplitView && session.horizontalShift == 0 && session.verticalShift == 0 &&
+                          !session.split && session.activeCount == 2 && f.jobs.count == 2,
+                          "A third display inherited an active profile")
+                session.setPreset(.qdOLED)
+                session.selectDisplay(a.id)
+                try check(session.running && session.split && session.reverse && session.horizontalShift == 0.07 &&
+                          session.verticalShift == -0.19, "A lost settings when selecting C")
+                session.reset()
+                try check(!session.capturesInSplitView && first.options.offset == 0 &&
+                          first.options.horizontal == 0 && first.options.split == 0 &&
+                          second.options.horizontal == -0.08 && second.options.offset == 0.22 &&
+                          first.stops == 0 && second.stops == 0, "Reset affected the wrong live stream")
+                session.suspend()
+            }
+
+            try await test("a background startup failure and late callbacks cannot corrupt the selected stream") { f in
+                let a = Fixture.screen, b = Fixture.monitor(10, serial: 90)
+                f.others = [b]
+                var session = f.launch()
+                session.selectDisplay(a.id)
+                session.toggle()
+                session.toggle(b)
+                let selected = try await f.pending(on: a)
+                let broken = try await f.pending(on: b)
+                broken.report?(Failure("B failed before its first frame"))
+                try check(session.busy && !session.running && !session.isOn(b) && session.notice.isEmpty &&
+                          session.activeCount == 1 && selected.stops == 0 && broken.stops == 1,
+                          "Background failure was attributed to A")
+                session.toggle(b)
+                let replacement = try await f.started(session, on: b)
+                broken.deliver()
+                broken.report?(NSError(domain: SCStreamErrorDomain, code: SCStreamError.Code.userStopped.rawValue))
+                try check(session.busy && !f.enabled && session.isRunning(b) && replacement.stops == 0,
+                          "A stale callback stopped the replacement or confirmed another display")
+                selected.deliver()
+                replacement.report?(NSError(domain: SCStreamErrorDomain, code: SCStreamError.Code.userStopped.rawValue))
+                try check(session.running && f.enabled && !session.isOn(b) && session.activeCount == 1 &&
+                          session.notice.isEmpty && replacement.stops == 1, "System stop on B affected A")
+                session.suspend()
+                session = f.launch()
+                _ = try await f.started(session, on: a)
+                try check(session.target == a && !session.isOn(b) && f.jobs.count == 4, "Stopped B was restored")
+                session.suspend()
+            }
+
+            try await test("unselected display reconnects silently on a different port, even after a restart") { f in
+                let a = Fixture.screen, b = Fixture.monitor(10, serial: 90)
+                let moved = Fixture.monitor(72, serial: 90, scale: 2)
+                f.others = [b]
+                var session = f.launch()
+                session.selectDisplay(b.id)
+                session.applyCalibration(horizontal: -0.13, vertical: 0.08)
+                session.split = true
+                session.toggle()
+                let old = try await f.started(session)
+                session.selectDisplay(a.id)
+                session.toggle()
+                let foreground = try await f.started(session)
+                f.others = []
+                session.checkDisplay()
+                try check(old.stops == 1 && session.activeCount == 1 && session.running &&
+                          foreground.stops == 0 && session.target == a, "Unplugging B interrupted A")
+                session.suspend()
+                session = f.launch()
+                let current = try await f.started(session)
+                let checks = f.prompts
+                f.others = [moved]
+                for _ in 0..<3 { session.checkDisplay() }
+                let returned = try await f.started(session, on: moved)
+                old.report?(Failure("late error on previous port"))
+                try check(session.target == a && session.running && session.activeCount == 2 &&
+                          current.stops == 0 && f.jobs.count == 4 && f.prompts == checks + [false],
+                          "Background reconnect changed selection, prompted or duplicated a job")
+                try check(returned.options.pixels == 2 && returned.options.horizontal == -0.13 &&
+                          returned.options.offset == 0.08 && returned.options.split == 1,
+                          "Background reconnect lost calibration or reused the old display scale")
+                f.others = [b]
+                session.checkDisplay()
+                let back = try await f.started(session, on: b)
+                returned.report?(NSError(domain: SCStreamErrorDomain, code: SCStreamError.Code.userStopped.rawValue))
+                try check(returned.stops == 1 && back.options.pixels == 1 && session.isRunning(b) &&
+                          session.target == a && current.stops == 0 && f.jobs.count == 5,
+                          "A coalesced port change or stale stop lost the unselected stream")
+                session.suspend()
+            }
+
+            for explicitStop in [false, true] {
+                let reason = explicitStop ? "a system stop" : "a terminal frame"
+                try await test("two displays swap IDs while \(reason) is pending on A") { f in
+                    let a = Fixture.monitor(10, serial: 90), b = Fixture.monitor(11, serial: 91, scale: 2)
+                    let movedA = Fixture.monitor(b.id, serial: 90), movedB = Fixture.monitor(a.id, serial: 91, scale: 2)
+                    f.display = a
+                    f.others = [b]
+                    let session = f.launch()
+                    session.selectDisplay(a.id)
+                    session.applyCalibration(horizontal: 0.03, vertical: -0.18)
+                    session.split = true
+                    session.toggle()
+                    let first = try await f.started(session)
+                    session.selectDisplay(b.id)
+                    session.setPreset(.woled)
+                    session.toggle()
+                    let second = try await f.started(session)
+                    let feed = first.attachFeed(gpu)
+                    feed.work.sync {
+                        feed.stoppedFrame()
+                        if explicitStop {
+                            feed.stoppedWithError(NSError(domain: SCStreamErrorDomain,
+                                                         code: SCStreamError.Code.userStopped.rawValue))
+                        }
+                    }
+                    // Both keys are still present. Neither old display ID is vacant.
+                    f.display = movedB
+                    f.others = [movedA]
+                    session.checkDisplay()
+                    let newB = try await f.started(session, on: movedB)
+                    try check(first.stops == 1 && second.stops == 1 && session.target == movedB &&
+                              newB.options.pixels == 2 && newB.options.horizontal == 0.10 &&
+                              newB.options.offset == 0 && newB.options.split == 0, "ID swap changed B's profile")
+                    if !explicitStop {
+                        let newA = try await f.started(session, on: movedA)
+                        try check(newA.options.pixels == 1 && newA.options.horizontal == 0.03 &&
+                                  newA.options.offset == -0.18 && newA.options.split == 1,
+                                  "ID swap changed A's live calibration")
+                    }
+                    session.selectDisplay(movedA.id)
+                    try check(session.isOn == !explicitStop && session.isRunning(movedB) &&
+                              session.horizontalShift == 0.03 && session.verticalShift == -0.18 && session.split &&
+                              f.jobs.count == (explicitStop ? 3 : 4), "System stop applied to the wrong profile")
+                    session.suspend()
+                }
+            }
+
+            try await test("restart restores both enabled displays, only the background one, then neither") { f in
+                let a = Fixture.screen, b = Fixture.monitor(10, serial: 90)
+                f.others = [b]
+                var session = f.launch()
+                session.selectDisplay(a.id)
+                session.toggle(a)
+                session.toggle(b)
+                let first = try await f.started(session, on: a)
+                let second = try await f.started(session, on: b)
+                session.suspend()
+                session.suspend()
+                try check(first.stops == 1 && second.stops == 1 && session.activeCount == 0,
+                          "Suspending two displays released a job twice or leaked one")
+                f.display = b
+                f.others = [a]
+                session = f.launch()
+                session.restore()
+                session.checkDisplay()
+                _ = try await f.started(session, on: b)
+                _ = try await f.started(session, on: a)
+                try check(session.target == a && session.activeCount == 2 && f.jobs.count == 4 &&
+                          f.prompts == [true, true, false, false], "Relaunch did not restore both displays exactly once")
+                session.toggle()
+                session.suspend()
+                session = f.launch()
+                _ = try await f.started(session, on: b)
+                try check(session.target == a && !session.isOn && session.activeCount == 1 &&
+                          !f.enabled && f.jobs.count == 5, "Selected OFF suppressed background ON")
+                session.toggle(b)
+                session.suspend()
+                session = f.launch()
+                try check(session.target == a && !session.isOn(b) && session.activeCount == 0 &&
+                          f.jobs.count == 5 && f.prompts.count == 5, "A manually disabled display restarted")
+            }
+
+            try await test("a missing selection waits while another display keeps running") { f in
+                let a = Fixture.screen, b = Fixture.monitor(10, serial: 90)
+                f.others = [b]
+                let session = f.launch()
+                session.selectDisplay(a.id)
+                session.toggle(a)
+                session.toggle(b)
+                let first = try await f.started(session, on: a)
+                let second = try await f.started(session, on: b)
+                f.unplug()
+                try f.checkAbsent(session, resume: true)
+                try check(session.activeCount == 1 && session.isRunning(b) && first.stops == 1 && second.stops == 0,
+                          "Losing the selected display stopped its neighbor")
+                session.selectDisplay(b.id)
+                try check(session.target == b && session.running && !session.waitingForDisplay && f.enabled,
+                          "Selecting B cancelled the missing display's resume")
+                f.connected = true
+                f.display = Fixture.otherPort
+                session.checkDisplay()
+                _ = try await f.started(session, on: Fixture.otherPort)
+                try check(session.target == b && session.running && session.activeCount == 2 &&
+                          second.stops == 0 && f.jobs.count == 3, "Returning A took selection or restarted B")
+                session.suspend()
+            }
+
+            try await test("cancel only the missing background display and ignore stale menu actions") { f in
+                let a = Fixture.screen, b = Fixture.monitor(10, serial: 90)
+                let replacement = Fixture.monitor(b.id, serial: 91)
+                f.others = [b]
+                let session = f.launch()
+                session.selectDisplay(a.id)
+                session.toggle(a)
+                let first = try await f.started(session)
+                session.toggle(b)
+                let other = try await f.started(session, on: b)
+                f.others = [replacement]
+                session.checkDisplay()
+                guard let key = b.profileKey else { throw Failure("Fixture B requires a stable key") }
+                try check(other.stops == 1 && !session.canToggle(b) && session.canToggle(replacement) &&
+                          session.waitingProfiles.map(\.key) == [key], "The wrong display is waiting after ID reuse")
+                session.toggle(b)
+                try check(!session.isOn(replacement) && f.jobs.count == 2, "Stale menu action toggled a different display")
+                session.cancelResume(for: key)
+                f.others = [b]
+                session.checkDisplay()
+                try check(session.waitingProfiles.isEmpty && session.target == a && session.running &&
+                          session.activeCount == 1 && first.stops == 0 && f.enabled &&
+                          !session.isOn(b) && f.jobs.count == 2, "Cancelling missing B affected A or let B resume")
+                session.suspend()
+            }
+
+            try await test("same-name display numbers follow serials through waiting and swapped ports") { f in
+                let a = Fixture.monitor(10, serial: 91), b = Fixture.monitor(11, serial: 90)
+                guard let keyA = a.profileKey, let keyB = b.profileKey, keyA != keyB else {
+                    throw Failure("Fixture requires distinct serials")
+                }
+                f.display = a
+                f.others = [b]
+                let session = f.launch()
+                session.toggle(a)
+                session.toggle(b)
+                _ = try await f.started(session, on: a)
+                _ = try await f.started(session, on: b)
+                let titleA = session.displayTitle(a), titleB = session.displayTitle(b)
+                try check(Set([titleA, titleB]) == ["OLED (1)", "OLED (2)"], "Same-name displays were not numbered")
+
+                f.others = []
+                session.checkDisplay()
+                try check(session.displayTitle(a) == titleA && session.waitingProfiles.count == 1 &&
+                          session.waitingProfiles.first?.key == keyB && session.waitingProfiles.first?.name == titleB,
+                          "Connected and waiting displays lost their distinct names")
+                f.unplug()
+                session.checkDisplay()
+                let waiting = Dictionary(uniqueKeysWithValues: session.waitingProfiles.map { ($0.key, $0.name) })
+                try check(waiting == [keyA: titleA, keyB: titleB] && session.activeCount == 0,
+                          "Names changed when both displays were waiting")
+
+                let movedA = Fixture.monitor(b.id, serial: a.serial), movedB = Fixture.monitor(a.id, serial: b.serial)
+                f.display = movedB
+                session.checkDisplay()
+                _ = try await f.started(session, on: movedB)
+                try check(session.displayTitle(movedB) == titleB && session.waitingProfiles.first?.name == titleA,
+                          "The first returning display took its neighbor's name")
+                f.others = [movedA]
+                session.checkDisplay()
+                _ = try await f.started(session, on: movedA)
+                try check(session.displayTitle(movedA) == titleA && session.displayTitle(movedB) == titleB &&
+                          session.waitingProfiles.isEmpty && session.runningCount == 2 && f.jobs.count == 4,
+                          "Names followed the list order or port IDs instead of the saved profiles")
+                session.suspend()
+            }
+
+            try await test("identical monitors can run simultaneously only with temporary profiles") { f in
+                let a = Fixture.monitor(10, serial: 0), b = Fixture.monitor(11, serial: 0)
+                f.display = a
+                f.others = [b]
+                var session = f.launch()
+                session.selectDisplay(a.id)
+                session.setPreset(.woled)
+                session.split = true
+                session.toggle()
+                let first = try await f.started(session)
+                session.selectDisplay(b.id)
+                try check(session.temporaryDisplay && !session.isOn && !session.split && session.horizontalShift == 0,
+                          "Duplicate display inherited its twin's temporary state")
+                session.setPreset(.qdOLED)
+                session.toggle()
+                let second = try await f.started(session)
+                session.selectDisplay(a.id)
+                try check(session.temporaryDisplay && session.running && session.split && session.activeCount == 2 &&
+                          first.options.horizontal == 0.10 && second.options.offset == 0.14 &&
+                          second.options.horizontal == 0 && second.options.split == 0, "Temporary profiles merged")
+                session.suspend()
+                session = f.launch()
+                try check(session.target == nil && session.activeCount == 0 && f.jobs.count == 2 &&
+                          ProfileStore(f.prefs).current == nil, "Ambiguous profiles persisted or started silently")
+                session.selectDisplay(a.id)
+                try check(session.temporaryDisplay && session.horizontalShift == 0 && !session.split && !session.isOn,
+                          "Reopened ambiguous display kept a temporary profile")
             }
 
             // MARK: - Launch, saved settings and permissions
 
+            try await test("saved v1 profiles retain calibration and restore an unselected enabled TYPEC") { f in
+                // A literal pre-upgrade book exercises compatibility independently of today's encoder.
+                let stored = """
+                {"selected":"4321-222-90","legacyOwner":"1556-802-0","requireSelection":false,"profiles":{
+                  "1556-802-0":{"name":"TYPEC","preset":"custom","horizontal":-0.04,"vertical":0.14,
+                                "reverse":false,"split":true,"enabled":true},
+                  "4321-222-90":{"name":"OLED","preset":"custom","horizontal":0.19,"vertical":-0.06,
+                                 "reverse":true,"split":false,"enabled":false}}}
+                """
+                f.prefs.set(Data(stored.utf8), forKey: "displayProfiles.v1")
+                f.prefs.set(-0.31, forKey: "offset")
+                let b = Fixture.monitor(10, serial: 90)
+                f.others = [b]
+                let session = f.launch()
+                let old = try await f.started(session, on: Fixture.screen)
+                try check(session.target == b && !session.isOn && session.horizontalShift == 0.19 &&
+                          session.verticalShift == -0.06 && session.reverse && !session.split,
+                          "The previous selection or its signed calibration was lost during upgrade")
+                try check(old.options.offset == 0.14 && old.options.horizontal == -0.04 && old.options.split == 1 &&
+                          f.prompts == [false] && f.jobs.count == 1, "Saved TYPEC settings were replaced by defaults")
+                session.toggle(Fixture.screen)
+            }
+
+            try await test("legacy TYPEC settings migrate even after selecting a different monitor") { f in
+                f.prefs.set(true, forKey: "enabled")
+                f.prefs.set(-0.17, forKey: "offset")
+                let b = Fixture.monitor(10, serial: 90)
+                f.unplug()
+                f.others = [b]
+                let session = f.launch()
+                session.selectDisplay(b.id)
+                session.setPreset(.woled)
+                f.display = Fixture.screen
+                f.connected = true
+                session.checkDisplay()
+                let restored = try await f.started(session, on: Fixture.screen)
+                try check(session.target == b && !session.isOn && session.horizontalShift == 0.10 &&
+                          restored.options.offset == -0.17 && f.prompts == [false] && f.jobs.count == 1,
+                          "An unclaimed TYPEC profile was lost or migrated to the selected screen")
+                session.toggle(Fixture.screen)
+            }
+
             try await test("fresh launch, quit on, relaunch on, quit off, relaunch off") { f in
                 var session = f.launch()
                 try check(!session.engaged && !f.enabled && f.prompts.isEmpty, "First launch should be idle")
+                try check(session.horizontalShift == 0 && session.verticalShift == 0 && !session.split,
+                          "A new TYPEC display should start with zero shift on both axes")
                 session.toggle()
                 try check(!f.enabled, "Request alone persisted ON")
                 let first = try await f.started(session)
@@ -422,6 +828,7 @@ private func check(_ ok: Bool, _ reason: String, line: Int = #line) throws {
                 session.toggle()
                 let active = try await f.started(session)
                 session.strength = 0.23
+                session.horizontalShift = 0.09
                 session.split = true
                 session.reverse = true
                 try check(active.options.offset == -0.23 && active.options.split == 1, "Live settings not updated")
@@ -429,12 +836,15 @@ private func check(_ ok: Bool, _ reason: String, line: Int = #line) throws {
                 session = f.launch()
                 let restored = try await f.started(session)
                 try check(session.split && session.reverse && session.strength == 0.23, "UI preferences lost")
-                try check(restored.options.split == 1 && restored.options.offset == -0.23 &&
+                try check(restored.options.split == 1 && restored.options.offset == -0.23 && restored.options.horizontal == 0.09 &&
                           restored.options.pixels == 2 && restored.options.overlay == 1, "Wrong job options")
                 session.reset()
+                try check(session.running && restored.options.horizontal == 0 && restored.options.offset == 0 &&
+                          restored.options.split == 0, "Reset did not clear both live TYPEC shifts and split")
                 session.toggle()
                 session = f.launch()
-                try check(!session.split && !session.reverse && session.strength == 0.14, "Reset failed to persist")
+                try check(!session.split && !session.reverse && session.verticalShift == 0 &&
+                          session.horizontalShift == 0, "Reset failed to persist")
             }
 
             try await test("permission refusal on restore and manual start") { f in
@@ -790,6 +1200,17 @@ private func check(_ ok: Bool, _ reason: String, line: Int = #line) throws {
 
             // MARK: - Regression checks for migration, previews and timeouts
 
+            try await test("missing legacy offset defaults to zero without losing saved capture and split") { f in
+                f.prefs.set(true, forKey: "enabled")
+                f.prefs.set(true, forKey: "split")
+                let session = f.launch()
+                let job = try await f.started(session)
+                try check(session.verticalShift == 0 && session.horizontalShift == 0 &&
+                          job.options.horizontal == 0 && job.options.offset == 0 && job.options.split == 1,
+                          "Migration invented a correction or dropped the saved split setting")
+                session.suspend()
+            }
+
             try await test("legacy signed offsets migrate and direction survives zero") { f in
                 for reverse in [false, true] {
                     f.clear()
@@ -806,12 +1227,13 @@ private func check(_ ok: Bool, _ reason: String, line: Int = #line) throws {
             }
 
             try await test("busy preview coalesces changes and ignores stale errors") { f in
+                f.prefs.set(0.16, forKey: "offset")
                 let entered = DispatchSemaphore(value: 0)
                 let resume = DispatchSemaphore(value: 0)
                 let intermediate = DispatchSemaphore(value: 0)
                 let session = Session(gpu, preferences: f.prefs, available: { [Fixture.screen] }, connected: { _ in true },
                                       permission: { _ in false }, previewSample: { _, bytes, options in
-                    if options.offset == 0.14 {
+                    if options.offset == 0.16 {
                         entered.signal()
                         guard resume.wait(timeout: .now() + 2) == .success else {
                             throw Failure("Main actor blocked by preview")

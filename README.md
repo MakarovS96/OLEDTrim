@@ -1,41 +1,46 @@
 # OLEDTrim
 
-OLEDTrim is an experimental menu bar app for Apple silicon Macs. It adjusts the colored edges around text on an external display. Use the calibration wizard to compare samples on your own panel, then try live correction on the right half of the screen.
+OLEDTrim is an experimental menu bar app for Apple silicon Macs. It reduces colored edges around text on external displays. Use the calibration wizard to compare samples on each panel, then try live correction on the right half of the screen.
 
 **This project was entirely vibe-coded with Codex.** The original Windows project is [oguz463/OLEDTextFix](https://github.com/oguz463/OLEDTextFix).
 
-**OLEDTrim 0.5.0** stores corrections in small tiles and reuses them until that part of the screen changes. Text on a plain background regains correction sooner after scrolling. On 120 Hz displays, OLEDTrim now requests the fastest capture rate available.
+**Development version 0.6.0 (build 20)** supports simultaneous correction on multiple external displays. Each has its own switch and calibration. New displays start **off** with **both shifts at zero**. [Build from source](#build-and-test) to use these features.
 
 ## Download and install
 
 [**Download OLEDTrim 0.5.0 for Apple silicon**](https://github.com/MakarovS96/OLEDTrim/releases/download/v0.5.0/OLEDTrim-0.5.0.zip) · [Release notes](https://github.com/MakarovS96/OLEDTrim/releases/tag/v0.5.0) · [All releases](https://github.com/MakarovS96/OLEDTrim/releases)
 
-The ZIP contains **OLEDTrim.app** (version 0.5.0, build 19). If you are upgrading from 0.3.x, select your external display and check the correction settings in the calibration wizard. You can also [build from source](#build-and-test).
+The published ZIP contains **OLEDTrim.app** (version 0.5.0, build 19) and supports correction on one display at a time. The instructions below describe the development version.
 
 ZIP SHA-256 `c983deb5e1d3c0e887f1d27990ca4d72c04dc5ba2dba4bbde9d2eff7d067473e`
 
 - Requires Apple silicon and macOS 14.4 or later.
-- Use an external display in extended desktop mode with rotation off. You can connect multiple displays and correct one at a time. The built-in screen is excluded.
+- Use external displays in extended desktop mode with rotation off. OLEDTrim excludes the built-in screen.
 - Quit the old copy, unzip the download and move `OLEDTrim.app` to Applications. Open that copy to keep login and permission settings consistent.
 - The app is signed locally (ad hoc) and has no Apple notarization. macOS may block the first launch. See [Apple’s guide to opening apps safely](https://support.apple.com/en-us/102445).
 - Grant [Screen Recording access](#permissions-and-privacy) when prompted. After an update, macOS may ask again.
 
 ## Choose a display
 
-Click the OLEDTrim icon in the menu bar to see eligible displays. Select a screen to move the calibration window there. The blue display icon marks the selection. Click that row again to collapse or expand its settings. The top slider always adjusts the vertical shift. The second slider adjusts the horizontal shift.
+Click the OLEDTrim menu bar icon or open **OLEDTrim Settings…**. The list shows compatible external displays. OLEDTrim cannot tell whether a panel is OLED. Choose which displays need correction.
+
+- **Use a display’s switch** to start or stop its filter. Several filters can run together. The heading shows how many displays have correction on.
+- **Click a display name** to edit its settings. The blue icon marks the display you are editing. Selecting another display leaves all filters running. In the menu bar panel, click the selected name again to collapse its controls.
+- **Adjust each display separately.** The top slider controls vertical shift and the second controls horizontal shift. The preset, both shifts and **Right half only** belong to the selected display.
 
 You can change resolution or HiDPI scale without editing a configuration file. OLEDTrim checks that the screen geometry and backing buffer agree before drawing.
 
-Each new display starts with live correction **off**. OLEDTrim remembers the selected display and keeps its shift, preset, right-half comparison and last confirmed on/off state separate from other displays. Switching displays stops the old stream before opening a new one. Only the selected profile can start capture.
+A new profile starts with correction **off**, **Custom** selected, both shifts at **0.00 pt** and **Right half only** off. At zero shift, enabling capture leaves the image unchanged. Pick a preset or [calibrate](#calibrate) to see the effect. Existing profiles keep their saved settings, including any previous TYPEC calibration.
 
 ### Display identity and reconnecting
 
 - OLEDTrim matches vendor, model and serial number across ports. It uses the current display ID and position for capture. With no serial number, the app falls back to vendor and model. Identical serial-less units connected one at a time can share a profile.
-- When the identity is missing or multiple online screens have the same identity, choose a display manually. The selection is temporary and starts with correction off. The app does not automatically transfer capture from one indistinguishable display to another.
+- Numbers distinguish displays with the same name, including any that are waiting to resume. If two displays have different serial numbers, exchanging ports keeps their settings and labels together.
+- If a screen has no usable identity or several online screens report the same identity, each gets a temporary profile. You can adjust them independently while connected. They start off at zero and require manual setup after disconnecting or quitting.
 - When upgrading from 0.3.x, the previous APT0322 settings are reserved for the original vendor and model (1556 and 802). Connecting a different model will not import that calibration.
-- When you unplug the selected monitor, capture stops and the overlay closes. The enable control is disabled. If correction was on, the app waits for that monitor and resumes even after changing ports, sleeping or relaunching. You can cancel auto-resume while waiting.
+- Unplugging a monitor closes its overlay and stops its capture. Other monitors keep their own settings and on/off states. When a recognized display returns, OLEDTrim restores its last confirmed state even through another port, after sleep or after an app restart. The display you are editing can be different. To keep a missing monitor off, click **Cancel** next to its **Waiting to resume** row.
 - Rotation, mirroring and unsupported display modes pause capture. Returning to a compatible mode allows automatic recovery. A manual stop in OLEDTrim or macOS keeps correction off until you enable it again.
-- If startup fails, resolve the error and enable correction manually. If a running stream fails, the overlay closes. An unexplained stop on a connected screen requires manual confirmation because it may have been a user request.
+- If capture fails to start, resolve the error and enable that display manually. A failure on one display leaves the others running. An unexplained stop on a connected screen requires manual confirmation because it may have been a user request.
 
 ## Calibrate
 
@@ -57,22 +62,22 @@ The preview and wizard use locally generated text. You can calibrate with live c
 
 These presets are suggestions. OLEDTrim does not identify the physical subpixel layout from the model name. Positive shifts move red and blue right or down, and green in the opposite direction. Changing the sign reverses that axis. The app limits each shift to ±0.35 screen points. A shift of 0.14 uses 0.14 backing pixels at 1× and 0.28 at 2×. The final physical displacement can vary with display scaling.
 
-Reset restores the display defaults and turns off split view. The original APT0322 defaults to +0.14 vertical, other models to zero. Reset preserves the capture state. To stop screen capture, use the correction switch. Zero shift and right-half mode leave capture running.
+**Reset** sets both shifts to zero, selects **Custom** and turns off split view for just the display you are editing. It preserves the on/off state. To stop screen capture, turn off that display’s switch. Zero shift and right-half mode leave capture running.
 
 ## Menu bar and startup
 
-- **Click** the menu bar icon for the control panel. **Right-click** for quick actions, including showing the main window and quitting. Both windows follow the system appearance. In the panel, **Show Preview** compares the original sample (A) with the adjusted sample (B).
+- **Click** the menu bar icon for the control panel. **Right-click** for a separate start or stop action for each display, controls for waiting displays, the main window and Quit. Both windows follow the system appearance. In the panel, **Show Preview** compares the original sample (A) with the adjusted sample (B).
 - Switching to another app hides the settings window. Choose **Show OLEDTrim** in the menu bar to continue where you left off, including during calibration. Correction keeps running while the window is hidden.
 - Starting with build 12, the correction layer uses the [transient window behavior](https://developer.apple.com/documentation/appkit/nswindow/collectionbehavior-swift.struct/transient) so macOS can hide it in Mission Control while it rearranges windows. If text ever appears doubled, right-click the menu bar icon and choose **Stop Correction**.
-- Close the main window with ⌘W to hide the Dock icon and keep the menu bar service running. Use ⌘Q to close the overlay and quit. The next launch restores the selected profile.
+- Close the main window with ⌘W to hide the Dock icon and keep the menu bar service running. Use ⌘Q to close all overlays and quit. The next launch restores the editor selection and each display’s saved state.
 - Turn on **Open at Login** in the main window or menu bar panel to start in the menu bar without opening the window. This option is off by default and independent of correction. The app allows an initial five seconds for displays to appear and continues monitoring after that.
 - If macOS requires approval, choose **Open Login Items**. Choose **Remove Login Item** to cancel a pending registration. Turning off login startup leaves the current session running. OLEDTrim refreshes [SMAppService.mainApp](https://developer.apple.com/documentation/servicemanagement/smappservice/mainapp) when you return to the app or open the panel.
 
 ## Permissions and privacy
 
-Manage access in **System Settings → Privacy & Security → Screen & System Audio Recording**. Quit and reopen OLEDTrim if prompted, then turn correction on. In 0.5.0 the app reports success once the first capture has settled and the initial overlay update has been submitted to Core Animation.
+Manage access in **System Settings → Privacy & Security → Screen & System Audio Recording**. Quit and reopen OLEDTrim if prompted, then turn correction on. OLEDTrim confirms each display separately once the first capture has settled and the initial overlay update has been submitted to Core Animation.
 
-The macOS permission is broader than the selected display. OLEDTrim opens a single screen stream, excludes its own windows and requests no audio. Frames stay in memory on your Mac and are never saved or transmitted. Display settings and identifiers stay in local preferences.
+OLEDTrim opens one stream per enabled display, excludes its own windows and requests no audio. Choosing a display for calibration does not start a stream. Frames stay in memory on your Mac and are never saved or transmitted. Display settings and identifiers stay in local preferences.
 
 Rebuilding the app changes its local signature. If macOS keeps requesting access after an update, quit OLEDTrim. In Screen & System Audio Recording, remove only the old OLEDTrim entry with the minus button, add the current app with the plus button and reopen it.
 
@@ -86,9 +91,11 @@ Rebuilding the app changes its local signature. If macOS keeps requesting access
 
 ## How it works
 
-### Live correction in 0.5.0
+### Live correction per display
 
-1. [ScreenCaptureKit](https://developer.apple.com/documentation/screencapturekit/sccontentfilter) excludes OLEDTrim and leaves the pointer to macOS. It delivers full-resolution Display P3 BGRA frames with a queue depth of three. Core Video maps each image to Metal. One job can run at a time. If a new frame arrives while the GPU is busy, only the latest pending image survives. Each job holds its input until the GPU finishes.
+Each enabled display has its own capture stream, motion history, tiles and overlay. The streams share a Metal renderer. Enabling more displays increases GPU work and memory use. The measurements below cover one display.
+
+1. [ScreenCaptureKit](https://developer.apple.com/documentation/screencapturekit/sccontentfilter) excludes OLEDTrim and leaves the pointer to macOS. It delivers full-resolution Display P3 BGRA frames with a queue depth of three. Core Video maps each image to Metal. Each display processes one job at a time. If a new frame arrives while the GPU is busy, only the latest pending image survives. Each job holds its input until the GPU finishes.
 2. ScreenCaptureKit supplies [changed rectangles](https://developer.apple.com/documentation/screencapturekit/scstreamframeinfo/dirtyrects) in pixels. OLEDTrim marks the 32 × 32 blocks they touch. Metal computes two position-sensitive 32-bit RGB checksums per marked block and compares them with the previous values. On a 4096 × 2560 display, the checksum history uses 80 KiB and the change map uses 10 KiB. The latest full-resolution BGRA image remains available for slider changes and delayed redraws.
 3. The first scan covers the entire image. OLEDTrim repeats the full check if the list is missing, empty, invalid or longer than 256 rectangles, or if a newer frame replaced an unprocessed input. It also checks the next fresh frame once a second has elapsed since the last full scan. Unchanged blocks still advance their timers. After capture goes idle, two scheduled redraws allow both delays to expire without another input frame.
 4. A changed block gets the shorter delay if at least half its 2 × 2 cells are flat and nearly neutral. A longer delay already in progress takes precedence. Moving blocks and their immediate neighbors remain transparent. The CPU reads one byte per block to find where correction is needed. A settings change forces a new coverage check.
@@ -201,14 +208,14 @@ bash Tools/check-pixels.sh /path/to/OLEDTrim-0.4.2
 
 - **Self-test** uses generated pixels to check direction, strength, both axes, motion, split view, protection of saturated colors, display exclusion, cropped tiles, damage fallback, the 100 and 250 ms thresholds and buffer lifetimes.
 - **Panel test** temporarily shows a transparent, click-through Metal layer. Connect exactly one eligible external display. The test checks geometry, presentation and teardown without opening a screen stream.
-- **Lifecycle tests** use isolated preferences and fake capture jobs to check selection, reconnection, settings migration, sleep, app restarts, permission errors, stop events, startup timeout and preview updates.
+- **Lifecycle tests** use isolated preferences and fake capture jobs to check concurrent filters, separate settings, zero defaults, port changes, swapped display IDs, ambiguous identities, migration, sleep, app restarts, permission errors, stop events, startup timeout and preview updates.
 - **Login tests** simulate the service and settings action. They leave real login items untouched.
 - **Package tests** build two temporary copies and check signature validity, clean updates, recovery from a failed replacement and refusal to overwrite unrelated paths.
 - **Pixel comparison** renders the same inputs in the reference and current source trees. It compares all four BGRA channels byte for byte, including transparent pixels, at 1× and 2×. It checks both shift directions, both axes together, split mode and the return to static text after motion.
 - **Tile benchmark** runs the live scanner and tile writer with synthetic frames. It reports elapsed time, GPU time and the allocation size of current surfaces. Capture, compositing and the settings UI are outside this test.
 - **Full-frame benchmark** (`Tools/benchmark.sh`) renders generated 4096 × 2560 frames with a +0.14 vertical shift at 2×. It reports GPU time with 0%, 50% and 100% of the image moving. Pass another source tree as an argument to compare renderer versions. Process peak RSS in this test excludes screen capture, WindowServer and the app UI.
 
-For a hardware check, unplug an active monitor while leaving a second one connected. Verify that the overlay disappears and the second screen remains untouched. Reconnect through another port and check that the chosen settings return. Repeat after manually stopping the filter and verify it stays off. Compare text and video on the physical panel.
+For a hardware check, enable two monitors with different shifts. Turn on **Right half only** for just one monitor and verify that switching the editor leaves both filters unchanged. Unplug one monitor, keep editing the other and reconnect the first through a different port. Verify that its own settings and filter return. Repeat after turning that filter off and verify it stays off. Compare text and video on each physical panel.
 
 ### Live comparison without replacing the installed app
 
