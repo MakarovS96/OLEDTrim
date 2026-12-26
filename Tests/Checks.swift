@@ -327,7 +327,7 @@ private func checkTiles(_ gpu: Renderer) throws {
                         refresh: 60, name: "Synthetic", vendor: 0, model: 0, serial: 0)
     let textures = try CaptureTextures(gpu.device)
     let tiles = try TileRenderer(gpu, width: target.width, height: target.height)
-    let options = Options(offset: 0.14, pixels: 1, overlay: 1)
+    var options = Options(offset: 0.14, pixels: 1, overlay: 1)
     func step(_ frame: CVPixelBuffer, at ms: UInt64, repeated: Bool = false,
               damage: [CGRect]? = nil) throws -> [TilePatch] {
         let (holder, source) = try textures.wrap(frame)
@@ -347,6 +347,24 @@ private func checkTiles(_ gpu: Renderer) throws {
     guard added.count == 4, surfaces.count == 4, bytes > 0, bytes < target.width * target.height * 4
     else { throw Failure("Expected four small correction surfaces, got \(surfaces.count) using \(bytes) bytes") }
     guard try step(lines, at: hold + 1).isEmpty else { throw Failure("Unchanged tiles were rewritten") }
+    // At width 513, pixel 256 belongs to the right half. Both right-side
+    // surfaces must survive a split toggle, but not a simultaneous shift edit.
+    options.split = 1
+    let hidden = try step(lines, at: hold + 1, repeated: true)
+    options.split = 0
+    let shown = try step(lines, at: hold + 1, repeated: true)
+    guard Set(hidden.map(\.index)) == [0, 3], hidden.allSatisfy({ $0.surface == nil }),
+          Set(shown.map(\.index)) == [0, 3], shown.allSatisfy({ $0.surface != nil })
+    else { throw Failure("Split view rewrote unchanged right-side tiles or left stale tiles") }
+    options.split = 1
+    options.offset = 0.17
+    let changed = try step(lines, at: hold + 1, repeated: true)
+    guard changed.count == 4, changed.compactMap(\.surface).count == 2
+    else { throw Failure("Simultaneous split and shift changes left stale tiles") }
+    options.split = 0
+    options.offset = 0.14
+    _ = try step(lines, at: hold + 1, repeated: true)
+    print("PASS: split changes retain the right half unless the correction also changes")
     let removed = try step(syntheticFrame(target), at: hold + 2)
     guard Set(removed.map(\.index)) == Set(added.map(\.index)), removed.allSatisfy({ $0.surface == nil })
     else { throw Failure("Tile removals did not match the previous output") }
@@ -439,6 +457,20 @@ private func checkTiles(_ gpu: Renderer) throws {
     guard newest != nil, let tiles = layer.sublayers, tiles.allSatisfy({
         $0.contents != nil && !$0.frame.isEmpty && $0.frame.width * $0.frame.height < layer.bounds.width * layer.bounds.height
     }) else { throw Failure("Missing idle input or invalid tile content or size") }
+
+    // Even without another capture, the final edit in a burst must win.
+    for i in 1...60 {
+        feed.update(Options(offset: Float(i % 35 + 1) / 100, pixels: Float(target.scale), overlay: 1))
+    }
+    feed.update(Options(offset: 0, pixels: Float(target.scale), overlay: 1))
+    try waitForPanel("Last slider edit did not clear the idle overlay") {
+        (layer.sublayers ?? []).isEmpty && feed.work.sync { !feed.isDrawing }
+    }
+    feed.update(Options(offset: 0.14, pixels: Float(target.scale), overlay: 1))
+    try waitForPanel("Last slider edit did not restore the idle overlay") {
+        !(layer.sublayers ?? []).isEmpty && feed.work.sync { !feed.isDrawing }
+    }
+    print("PASS: rapid edits apply the final correction on a static screen")
 
     // Replacing the idle input must free its capture token immediately. A
     // running scan can still need its source for a second pass on the work queue.

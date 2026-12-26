@@ -259,7 +259,7 @@ kernel void findInk(texture2d<float> source [[texture(0)]],
                     constant Options &o [[buffer(0)]],
                     device const uchar *excluded [[buffer(1)]],
                     device uchar *coverage [[buffer(2)]],
-                    constant uint &refresh [[buffer(3)]],
+                    constant uint &refreshWidth [[buffer(3)]],
                     uint2 group [[threadgroup_position_in_grid]],
                     uint2 tid [[thread_position_in_threadgroup]],
                     uint lane [[thread_index_in_threadgroup]]) {
@@ -272,7 +272,8 @@ kernel void findInk(texture2d<float> source [[texture(0)]],
     threadgroup atomic_uint ink;
     if (lane == 0) {
         // Broadcast the decision before updating coverage in place.
-        atomic_store_explicit(&ink, !refresh && coverage[i] ? 3u : 1u, memory_order_relaxed);
+        bool reuse = group.x * 32 >= refreshWidth && coverage[i] != 0;
+        atomic_store_explicit(&ink, reuse ? 3u : 1u, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (atomic_load_explicit(&ink, memory_order_relaxed) == 3u) return;

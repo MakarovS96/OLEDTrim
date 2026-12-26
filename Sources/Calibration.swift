@@ -101,28 +101,6 @@ struct CalibrationPlan {
     }
 }
 
-// Use the same backing pixels for every letter, even on a fractional scroll offset.
-private struct CalibrationSample: NSViewRepresentable {
-    let image: NSImage
-    final class Canvas: NSView {
-        var image: NSImage?
-        override func draw(_ dirtyRect: NSRect) {
-            guard let image, let context = NSGraphicsContext.current else { return }
-            let previous = context.imageInterpolation
-            context.imageInterpolation = .none
-            defer { context.imageInterpolation = previous }
-            let rect = backingAlignedRect(NSRect(origin: .zero, size: image.size), options: .alignAllEdgesNearest)
-            image.draw(in: rect)
-        }
-    }
-
-    func makeNSView(context: Context) -> Canvas { Canvas() }
-    func updateNSView(_ view: Canvas, context: Context) {
-        view.image = image
-        view.needsDisplay = true
-    }
-}
-
 struct CalibrationWizard: View {
     @ObservedObject var session: Session
     let target: Target
@@ -213,7 +191,8 @@ struct CalibrationWizard: View {
     private var sample: some View {
         Group {
             if let image = showOriginal ? session.original : images[plan.selection] {
-                CalibrationSample(image: image)
+                // Keep the generated pixels at their native size, just as in Settings.
+                Image(nsImage: image).interpolation(.none).accessibilityHidden(true)
             } else if failed {
                 Image(systemName: "exclamationmark.triangle").foregroundStyle(.secondary)
             } else {

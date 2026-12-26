@@ -90,7 +90,7 @@ final class TileRenderer {
     private var masks: [UInt64]
     private var lastMS: UInt64?
     private var lastSettings: Options?
-    private var refresh = true
+    private var refreshWidth = 0
     private var params = Options(offset: 0)
 
     init(_ gpu: Renderer, width: Int, height: Int) throws {
@@ -124,7 +124,15 @@ final class TileRenderer {
         else { throw Failure("The captured image no longer fits the tile grid.") }
 
         // Compare the incoming settings before adding per-frame motion state.
-        refresh = options != lastSettings
+        // A split-only change affects pixel centers strictly left of the midpoint.
+        // Recompute any block or tile crossing it, including on odd-width displays.
+        var previous = lastSettings
+        previous?.split = options.split
+        if lastSettings == options {
+            refreshWidth = 0
+        } else {
+            refreshWidth = previous == options ? width / 2 : width
+        }
         lastSettings = options
         params = options
         params.tileSize = UInt32(MotionMask.tileSize)
@@ -150,7 +158,7 @@ final class TileRenderer {
         try motion.expand(command, gpu.expandMotionPipeline)
 
         let ink = try encoder(command, gpu.findInk)
-        var invalidate: UInt32 = refresh ? 1 : 0
+        var invalidate = UInt32(refreshWidth)
         ink.setTexture(source, index: 0)
         ink.setBytes(&params, length: MemoryLayout<Options>.stride, index: 0)
         ink.setBuffer(motion.excluded, offset: 0, index: 1)
@@ -253,8 +261,11 @@ final class TileRenderer {
         let next = layout()
         var patches = [TilePatch]()
         var writes = [Int]()
+        let across = (columns + Self.blocksPerSide - 1) / Self.blocksPerSide
+        let tileWidth = MotionMask.tileSize * Self.blocksPerSide
         for i in next.indices {
-            if next[i] == masks[i] && (!refresh || next[i] == 0) { continue }
+            let x = (i % across) * tileWidth
+            if next[i] == masks[i] && (x >= refreshWidth || next[i] == 0) { continue }
             if next[i] == 0 { patches.append(.remove(i)) }
             else { writes.append(i) }
         }

@@ -208,6 +208,8 @@ import AppKit
         guard let selected else { return }
         if calibrationTarget != nil { calibrationTarget = nil }
         var value = profile
+        let scale = selected.target.scale
+        let oldPreview = value.options(scale: scale)
         edit(&value)
         if trial != nil {
             trial = value
@@ -215,7 +217,8 @@ import AppKit
         } else {
             selected.adjust(value)
         }
-        refreshPreview()
+        // Split view only affects the live overlay, never the sample image.
+        if value.options(scale: scale) != oldPreview { refreshPreview() }
         notify()
     }
 

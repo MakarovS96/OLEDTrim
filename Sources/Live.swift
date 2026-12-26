@@ -176,6 +176,8 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
     private var tiles: TileRenderer?
     private var settleDeadlines: [UInt32: DispatchTime] = [:]
     private var options: Options
+    private var nextEdit = DispatchTime.now()
+    private var pendingEdit: Options?
     private var confirmed = false
     private var confirmAfter: DispatchTime?
     private var stopped = false  // Frames may stop before the delegate supplies a reason.
@@ -199,10 +201,33 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func update(_ value: Options) {
-        work.async {
-            self.options = value
-            self.paint()
+        work.async { [self] in
+            guard !stopped, canDraw else { return }
+            if pendingEdit != nil {
+                pendingEdit = value
+                return
+            }
+            guard value != options else { return }
+            if DispatchTime.now() >= nextEdit {
+                applyEdit(value)
+                return
+            }
+            // Keep one trailing edit during a drag, even on a static desktop.
+            pendingEdit = value
+            work.asyncAfter(deadline: nextEdit) { [weak self] in
+                guard let self, let latest = self.pendingEdit else { return }
+                self.pendingEdit = nil
+                self.applyEdit(latest)
+            }
         }
+    }
+
+    private func applyEdit(_ value: Options) {
+        guard !stopped, canDraw, value != options else { return }
+        options = value
+        // Only settings changes are paced. Capture and motion timers run as usual.
+        nextEdit = .now() + .milliseconds(33)
+        paint()
     }
 
     // Retirement is permanent. Keep listening for Stop Sharing while the
@@ -267,6 +292,7 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
         freshInput = false
         textures = nil
         tiles = nil
+        pendingEdit = nil
         settleDeadlines.removeAll()
         redrawPending = false
     }

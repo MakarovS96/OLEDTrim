@@ -4,13 +4,13 @@ OLEDTrim is an experimental menu bar app for Apple silicon Macs. It reduces colo
 
 **This project was entirely vibe-coded with Codex.** The original Windows project is [oguz463/OLEDTextFix](https://github.com/oguz463/OLEDTextFix).
 
-**OLEDTrim 0.7.0 · build 22** adds an optional Adaptive filter, blind A/B/C calibration, independent RGB adjustments and automatic retries after wake. Each external display has its own settings. Existing profiles keep Classic rendering. New displays start **off** with **zero correction**.
+**OLEDTrim 0.7.1 · build 23** reduces memory use when the calibration wizard opens and avoids redundant tile updates during adjustment. Classic, Adaptive and independent RGB offsets work per display. Existing profiles keep their settings. New displays start **off** with **zero correction**.
 
 ## Download and install
 
-[**Download OLEDTrim 0.7.0 for Apple silicon**](https://github.com/MakarovS96/OLEDTrim/releases/download/v0.7.0/OLEDTrim-0.7.0.zip) · [Release notes](https://github.com/MakarovS96/OLEDTrim/releases/tag/v0.7.0) · [All releases](https://github.com/MakarovS96/OLEDTrim/releases)
+[**Download OLEDTrim 0.7.1 for Apple silicon**](https://github.com/MakarovS96/OLEDTrim/releases/download/v0.7.1/OLEDTrim-0.7.1.zip) · [Release notes](https://github.com/MakarovS96/OLEDTrim/releases/tag/v0.7.1) · [All releases](https://github.com/MakarovS96/OLEDTrim/releases)
 
-The ZIP contains **OLEDTrim.app** (version 0.7.0, build 22). You can also [build it from source](#build-and-test).
+The ZIP contains **OLEDTrim.app** (version 0.7.1, build 23). You can also [build from source](#build-and-test).
 
 ZIP SHA-256 `86e052ef19b5551490ed57b0570b832990b895fc34a6d2abf3950651beede3d7`
 
@@ -119,6 +119,14 @@ The shader in `Sources/Trim.metal` checks saturation before interpolating in lin
 When macOS hides the overlay, OLEDTrim detaches the layer tree and discards pending frames. After Mission Control it stops the previous stream and starts a fresh one. The initial overlay stays transparent during the settling interval. Late GPU completions from the retired stream cannot repopulate it.
 
 Memory use depends on how much of the screen needs correction. A dense page can occupy almost every tile, and Core Animation can briefly retain replaced surfaces. Checksums can collide. Slight channel changes can also keep an area transparent longer than the threshold used in 0.4.2. If the system omits a changed region from an otherwise valid report, stale content may remain until the next full scan. The periodic check requires a fresh input frame.
+
+### Changes in 0.7.1
+
+The wizard displays the generated sample with a SwiftUI image at its native size and with interpolation disabled. This removes a separate AppKit drawing surface. In four isolated wizard openings per variant on an M3 Max, median peak memory fell from about 375 to 176 MiB. The test window used the real controls without screen capture. These figures apply to opening the wizard.
+
+The first live edit after a pause applies immediately. During a drag the display keeps only the latest pending setting and applies it after the remainder of a 33 ms interval. Capture and motion detection continue at their usual cadence. The last edit also applies on a stationary desktop.
+
+Switching right-half comparison alone preserves unchanged tiles on the right. A tile that straddles the middle can still change. Editing a shift or mode at the same time invalidates both halves. The local preview does not change when switching comparison on or off.
 
 ### Testing in 0.7.0
 
