@@ -58,11 +58,31 @@ import ScreenCaptureKit
     var failAtStart = false
     var prompts: [Bool] = []
     var jobs: [StubJob] = []
+    // Hold each retry until the test releases it, even after cancellation.
+    var delays: [UInt64] = []
+    var waiting: [CheckedContinuation<Void, Never>] = []
+    var delaysFinished = 0
     var prefs: UserDefaults { UserDefaults(suiteName: suite)! }
     var enabled: Bool { prefs.bool(forKey: "enabled") }
 
     init(_ gpu: Renderer) { self.gpu = gpu }
-    func clear() { prefs.removePersistentDomain(forName: suite) }
+    func clear() {
+        for delay in waiting { delay.resume() }
+        waiting.removeAll()
+        prefs.removePersistentDomain(forName: suite)
+    }
+
+    func expectDelay(_ seconds: UInt64) async throws {
+        try await eventually("No retry scheduled") { !self.waiting.isEmpty }
+        try check(waiting.count == 1 && delays.last == seconds, "Unexpected delay or duplicate retry")
+    }
+
+    func fireRetry() async throws {
+        try check(waiting.count == 1, "Missing or duplicate retry")
+        let before = delaysFinished
+        waiting.removeFirst().resume()
+        try await eventually("Retry did not return") { self.delaysFinished == before + 1 }
+    }
 
     func unplug() {
         display = nil
@@ -103,6 +123,11 @@ import ScreenCaptureKit
             (self.connected && (key == Fixture.screen.profileKey || key == ProfileStore.unclaimed))
         },
                               permission: { self.prompts.append($0); return self.granted },
+                              retryWait: { seconds in
+            self.delays.append(seconds)
+            await withCheckedContinuation { self.waiting.append($0) }
+            self.delaysFinished += 1
+        },
                               makeJob: { target, _, options in
             let job = StubJob(target, options)
             job.failAtStart = self.failAtStart
@@ -176,6 +201,88 @@ private func check(_ ok: Bool, _ reason: String, line: Int = #line) throws {
             }
 
             // MARK: - Display selection and profile identity
+
+            try await test("channel trims, mode, live settings and calibration survive a port change") { f in
+                let session = f.launch()
+                try check(!session.adaptive && session.trims == ChannelTrims(), "An untouched profile changed")
+                session.toggle()
+                let job = try await f.started(session)
+                let trims = ChannelTrims(red: [-0.04, 0.03], green: [0.01, 0], blue: [0.04, -0.02])
+                session.trims = trims
+                session.adaptive = true
+                session.split = true
+                let sample = await session.calibrationPreview(horizontal: 0, vertical: 0)
+                try check(sample != nil && sample !== session.original, "Zero base ignored channel adjustments")
+                session.applyCalibration(horizontal: 0.01, vertical: 0.14)
+                try check(job.options.adaptive == 1 && job.options.red == SIMD2<Float>(trims.red) &&
+                          job.options.green == SIMD2<Float>(trims.green) && job.options.blue == SIMD2<Float>(trims.blue) &&
+                          job.options.split == 1 && job.options.offset == 0.14, "Live options lost a calibration setting")
+                session.suspend()
+                f.display = Fixture.otherPort
+                let reopened = f.launch()
+                let restored = try await f.started(reopened)
+                try check(reopened.adaptive && reopened.trims == trims && restored.options.red == job.options.red,
+                          "Relaunch on another port lost channel settings")
+                let other = Fixture.monitor(777, serial: 987)
+                f.others = [other]
+                reopened.selectDisplay(other.id)
+                try check(!reopened.adaptive && reopened.trims == ChannelTrims() && !reopened.isOn,
+                          "A new monitor inherited advanced settings")
+                reopened.selectDisplay(Fixture.otherPort.id)
+                reopened.reset()
+                try check(reopened.running && !reopened.adaptive && reopened.trims == ChannelTrims() &&
+                          restored.options.red == .zero && restored.options.offset == 0, "Reset retained a channel offset")
+            }
+
+            try await test("no trial writes before Keep, cancellation on changes of display, sleep and stop") { f in
+                let session = f.launch()
+                session.setPreset(.qdOLED)
+                session.tryOtherMode()
+                try check(session.trialSeconds == 0 && !session.isOn, "A trial started screen capture")
+                session.toggle()
+                let job = try await f.started(session)
+                let old = ProfileStore(f.prefs).current
+                session.tryOtherMode()
+                session.trims.red.x = 0.07
+                session.split = true
+                try check(job.options.adaptive == 1 && job.options.red.x == 0.07 && job.options.split == 1 &&
+                          ProfileStore(f.prefs).current == old, "Draft was saved or missing from the display")
+                session.cancelTrial()
+                try check(job.options.adaptive == 0 && job.options.red == .zero && !session.split &&
+                          session.trialSeconds == 0, "Revert did not restore the original display")
+                session.tryOtherMode()
+                let second = Fixture.monitor(770, serial: 70)
+                f.others = [second]
+                session.selectDisplay(second.id)
+                try check(job.options.adaptive == 0 && session.trialSeconds == 0, "Trial leaked to another screen")
+                session.selectDisplay(Fixture.screen.id)
+                session.tryOtherMode()
+                session.suspend(forSleep: true)
+                try check(ProfileStore(f.prefs).current == old && session.trialSeconds == 0, "Sleep committed a trial")
+                session.restore()
+                let resumed = try await f.started(session)
+                session.tryOtherMode()
+                session.keepTrial()
+                try check(ProfileStore(f.prefs).current?.adaptive == true && resumed.options.adaptive == 1 &&
+                          session.trialSeconds == 0, "Keep failed to save a trial")
+                session.tryOtherMode()
+                session.toggle()
+                try check(!f.enabled && session.trialSeconds == 0 && ProfileStore(f.prefs).current?.adaptive == true,
+                          "Stopping a display saved trial values or restarted correction")
+            }
+
+            try await test("15-second trial expires without saving any edits") { f in
+                let session = f.launch()
+                session.verticalShift = 0.14
+                session.toggle()
+                let job = try await f.started(session)
+                session.tryOtherMode()
+                session.horizontalShift = -0.09
+                try check(session.trialSeconds == 15 && job.options.adaptive == 1, "No 15-second trial")
+                try await Task.sleep(nanoseconds: 15_600_000_000)
+                try check(session.trialSeconds == 0 && job.options.adaptive == 0 && job.options.horizontal == 0 &&
+                          session.running && ProfileStore(f.prefs).current?.horizontal == 0, "Trial did not expire")
+            }
 
             try await test("single external display, presets, calibration preview and reset") { f in
                 let screen = Fixture.monitor(10, serial: 90)
@@ -998,6 +1105,137 @@ private func check(_ ok: Bool, _ reason: String, line: Int = #line) throws {
 
             // MARK: - Capture failures, cancellation and sleep
 
+            func streamError(_ code: SCStreamError.Code) -> NSError {
+                NSError(domain: SCStreamErrorDomain, code: code.rawValue)
+            }
+
+            try await test("wake retries one confirmed monitor without interrupting its neighbor") { f in
+                let a = Fixture.screen, b = Fixture.monitor(55, serial: 55)
+                f.others = [b]
+                let session = f.launch()
+                session.selectDisplay(a.id)
+                session.verticalShift = 0.14
+                session.toggle(a)
+                session.toggle(b)
+                _ = try await f.started(session, on: a)
+                _ = try await f.started(session, on: b)
+                session.suspend(forSleep: true)
+                session.restore()
+                let other = try await f.started(session, on: b)
+                let first = try await f.pending(on: a)
+                first.report?(CaptureStartupError.firstFrameTimeout)
+                try await f.expectDelay(1)
+                session.restore()
+                session.retry()
+                first.deliver()
+                try check(f.enabled && !session.canRetry && !session.running && session.activeCount == 1 &&
+                          session.stateTitle(a) == "Retrying…" && f.jobs.count == 4 && first.stops == 1,
+                          "Duplicate restore or stale frame bypassed backoff")
+                session.selectDisplay(b.id)
+                try await f.fireRetry()
+                let second = try await f.pending(on: a)
+                first.report?(streamError(.userStopped))
+                second.report?(streamError(.noCaptureSource))
+                try await f.expectDelay(2)
+                try await f.fireRetry()
+                let restored = try await f.started(session, on: a)
+                try check(session.target == b && session.runningCount == 2 && other.stops == 0 &&
+                          restored.options.offset == 0.14 && f.prompts == [true, true, false, false, false, false],
+                          "Retry targeted the selection, changed options or requested permission")
+                session.suspend()
+            }
+
+            try await test("automatic retries are bounded and manual retry gives a fresh budget") { f in
+                f.prefs.set(true, forKey: "enabled")
+                let session = f.launch()
+                for seconds: UInt64 in [1, 2, 4] {
+                    let job = try await f.pending(on: Fixture.screen)
+                    job.report?(streamError(.failedToStart))
+                    try await f.expectDelay(seconds)
+                    session.restore()
+                    try await f.fireRetry()
+                }
+                let last = try await f.pending(on: Fixture.screen)
+                last.report?(CaptureStartupError.displayUnavailable)
+                session.restore()
+                session.checkDisplay()
+                try check(f.enabled && session.canRetry && session.paused && !session.notice.isEmpty &&
+                          f.jobs.count == 4 && f.delays == [1, 2, 4], "Retry limit lost intent or did not pause")
+                session.retry()
+                session.retry()
+                let manual = try await f.pending(on: Fixture.screen)
+                manual.report?(streamError(.noDisplayList))
+                try await f.expectDelay(1)
+                try await f.fireRetry()
+                _ = try await f.started(session)
+                try check(f.prompts == [false, false, false, false, true, false] && session.notice.isEmpty,
+                          "Manual retry duplicated requests or retained stale warning")
+                session.toggle()
+            }
+
+            for event in ["off", "sleep", "unplug", "port change", "permission loss"] {
+                try await test("pending retry is cancelled on \(event)") { f in
+                    f.prefs.set(true, forKey: "enabled")
+                    let session = f.launch()
+                    let job = try await f.pending(on: Fixture.screen)
+                    job.report?(CaptureStartupError.displayUnavailable)
+                    try await f.expectDelay(1)
+                    switch event {
+                    case "off": session.toggle()
+                    case "sleep": session.suspend(forSleep: true)
+                    case "unplug": f.unplug()
+                    case "port change": f.display = Fixture.otherPort
+                    default: f.granted = false
+                    }
+                    try await f.fireRetry()
+                    let keep = event != "off" && event != "permission loss"
+                    try check(f.enabled == keep && job.stops == 1 && !session.canRetry,
+                              "Failed to retire the retry or lost saved state")
+                    if event == "port change" {
+                        let replacement = try await f.started(session)
+                        try check(replacement.target == Fixture.otherPort && f.jobs.count == 2 && f.prompts.count == 2,
+                                  "Obsolete retry raced the replacement")
+                    } else {
+                        try check(f.jobs.count == 1 && !session.engaged &&
+                                  session.permissionMissing == (event == "permission loss"), "Obsolete capture started")
+                    }
+                    session.suspend()
+                }
+            }
+
+            try await test("only confirmed transient failures retry, and user stops always win") { f in
+                let session = f.launch()
+                session.toggle()
+                let first = try await f.pending(on: Fixture.screen)
+                first.report?(streamError(.noCaptureSource))
+                try check(!f.enabled && !session.isOn, "Unconfirmed startup was retried")
+                let failures: [Error] = [UnconfirmedStop(), streamError(.userStopped), streamError(.userDeclined),
+                                         NSError(domain: "unrelated", code: SCStreamError.Code.noCaptureSource.rawValue)]
+                for error in failures {
+                    session.toggle()
+                    _ = try await f.started(session)
+                    session.suspend(forSleep: true)
+                    session.restore()
+                    let waking = try await f.pending(on: Fixture.screen)
+                    waking.report?(error)
+                    session.restore()
+                    try check(!f.enabled && !session.isOn && !session.canRetry && f.delays.isEmpty,
+                              "Retried an explicit stop, permission denial or unrelated error")
+                }
+            }
+
+            try await test("capture permission refusal takes priority over a concurrent port change") { f in
+                f.prefs.set(true, forKey: "enabled")
+                let session = f.launch()
+                let job = try await f.pending(on: Fixture.screen)
+                f.display = Fixture.otherPort
+                job.report?(streamError(.userDeclined))
+                session.checkDisplay()
+                session.restore()
+                try check(!f.enabled && !session.isOn && f.jobs.count == 1 && f.prompts == [false],
+                          "A reconnect raced a permission denial")
+            }
+
             try await test("startup exception and callback failure before first frame") { f in
                 f.prefs.set(true, forKey: "enabled")
                 f.failAtStart = true
@@ -1017,8 +1255,8 @@ private func check(_ ok: Bool, _ reason: String, line: Int = #line) throws {
                 let session = f.launch()
                 session.toggle()
                 let old = try await f.started(session)
-                session.suspend()
-                session.suspend()
+                session.suspend(forSleep: true)
+                session.suspend(forSleep: true)
                 f.connected = false
                 f.display = nil
                 session.checkDisplay()
@@ -1149,8 +1387,58 @@ private func check(_ ok: Bool, _ reason: String, line: Int = #line) throws {
                 session.toggle()
             }
 
-            try await test("terminal frame immediately before sleep or mode change") { f in
-                for sleep in [false, true] {
+            try await test("TYPEC sends a terminal frame just before display sleep") { f in
+                let session = f.launch()
+                session.verticalShift = 0.14
+                session.toggle()
+                let old = try await f.started(session)
+                let feed = old.attachFeed(gpu)
+                feed.work.sync { feed.stoppedFrame() }
+                // The monitor is still online when the sleep notification arrives.
+                session.suspend(forSleep: true)
+                try check(f.enabled && !session.engaged && old.stops == 1, "Sleep erased TYPEC's confirmed ON")
+                session.restore()
+                session.restore()
+                let resumed = try await f.started(session)
+                try check(resumed.options.offset == 0.14 && f.jobs.count == 2 && f.prompts == [true, false],
+                          "Wake did not silently restore the calibrated filter exactly once")
+                session.toggle()
+            }
+
+            try await test("sleep preserves only confirmed filters, including a delayed monitor") { f in
+                let stopped = Fixture.monitor(41, serial: 41)
+                let starting = Fixture.monitor(42, serial: 42)
+                f.others = [stopped, starting]
+                let session = f.launch()
+                session.selectDisplay(Fixture.screen.id)
+                session.toggle(Fixture.screen)
+                session.toggle(stopped)
+                session.toggle(starting)
+                let active = try await f.started(session, on: Fixture.screen)
+                let cancelled = try await f.started(session, on: stopped)
+                let pending = try await f.pending(on: starting)
+                let feed = cancelled.attachFeed(gpu)
+                feed.work.sync {
+                    feed.stoppedFrame()
+                    feed.stoppedWithError(NSError(domain: SCStreamErrorDomain, code: SCStreamError.Code.userStopped.rawValue))
+                }
+                let sleeping = active.attachFeed(gpu)
+                sleeping.work.sync { sleeping.stoppedFrame() }
+                f.display = nil  // Still online, but already missing from the active list.
+                session.suspend(forSleep: true)
+                session.suspend(forSleep: true)
+                pending.deliver()
+                try check(f.enabled && f.jobs.allSatisfy { $0.stops == 1 }, "Sleep lost ON or leaked a stream")
+                session.restore()
+                try check(session.activeCount == 0 && !session.isOn(stopped) && !session.isOn(starting),
+                          "Wake enabled a manually stopped or unconfirmed filter")
+                _ = try await f.resume(session, on: Fixture.otherPort)
+                try check(session.runningCount == 1 && f.jobs.count == 4, "Wake resumed the wrong filters")
+                session.toggle(Fixture.otherPort)
+            }
+
+            try await test("unexplained terminal frame before quit or mode change remains off") { f in
+                for quit in [false, true] {
                     for explicitStop in [false, true] {
                         let session = f.launch()
                         session.toggle()
@@ -1165,7 +1453,7 @@ private func check(_ ok: Bool, _ reason: String, line: Int = #line) throws {
                             }
                         }
                         // Interrupt before either the main-thread callback or the fallback timer.
-                        if sleep {
+                        if quit {
                             session.suspend()
                             session.restore()
                         } else {
@@ -1256,9 +1544,9 @@ private func check(_ ok: Bool, _ reason: String, line: Int = #line) throws {
                 try check(session.preview !== session.original && session.previewError.isEmpty, "Stale preview won")
             }
 
-            try await test("first-frame timeout") { f in
-                f.prefs.set(true, forKey: "enabled")
+            try await test("first-frame timeout on a new activation stays off") { f in
                 let session = f.launch()
+                session.toggle()
                 try check(session.busy, "Timeout test never started")
                 try await eventually("First frame did not time out", timeout: 11) { !session.engaged }
                 try check(!f.enabled && f.jobs.first?.stops == 1 && !session.notice.isEmpty, "Timeout cleanup failed")

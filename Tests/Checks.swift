@@ -137,32 +137,49 @@ private func checkAxes(_ gpu: Renderer) throws {
     try expect(Live.captureInterval(for: 120) == .zero, "Native capture at 120 Hz")
     try expect(Live.captureInterval(for: 144) == CMTime(value: 1, timescale: 120), "120 fps cap above 120 Hz")
 
+    // Select by value, independently of the random letter assignment.
     var plan = CalibrationPlan()
-    try expect(plan.step == .vertical && plan.selection == .init(), "Calibration did not start neutral")
-    plan.choose(-14)
-    plan.next()
-    try expect(plan.step == .verticalFine && plan.candidates.contains(.init(y: -17)), "Vertical fine choices")
-    plan.choose(-17)
-    plan.next()
-    try expect(plan.step == .horizontal && plan.candidates.allSatisfy { $0.y == -17 }, "Lost Y on X selection")
-    plan.choose(14)
-    plan.next()
-    try expect(plan.step == .horizontalFine && plan.candidates.contains(.init(x: 11, y: -17)), "Horizontal fine choices")
-    plan.choose(11)
-    plan.next()
-    plan.choose(0)
-    try expect(plan.step == .review && plan.candidates.isEmpty &&
-               plan.selection.horizontal == 0.11 && plan.selection.vertical == -0.17, "Review changed shifts")
+    func choose(_ shift: CalibrationPlan.Shift) throws {
+        guard let index = plan.samples.firstIndex(of: shift) else { throw Failure("Missing calibration sample \(shift)") }
+        plan.index = index
+        plan.next()
+    }
+    try expect(plan.step == .vertical && plan.samples.map(\.y).sorted() == [-14, 0, 14], "Initial blind choices")
+    try choose(.init(y: 14))
+    let fine = plan.samples
+    try expect(plan.step == .verticalFine && fine.map(\.y).sorted() == [13, 14, 15], "Vertical fine choices")
+    try choose(.init(y: 13))
+    try expect(plan.step == .verticalConfirm && Set(plan.samples) == Set(fine) &&
+               zip(fine, plan.samples).allSatisfy { $0 != $1 }, "Confirmation kept an old label")
+    try choose(.init(y: 15))
+    try expect(plan.step == .verticalConfirm && plan.retry, "Inconsistent choices were accepted")
+    try choose(.init(y: 15))
+    try expect(plan.step == .horizontal && plan.samples.allSatisfy { $0.y == 15 }, "Lost the vertical result")
+    try choose(.init(x: -14, y: 15))
+    try expect(plan.step == .horizontalFine && plan.samples.map(\.x).sorted() == [-15, -14, -13], "Horizontal fine choices")
+    try choose(.init(x: -13, y: 15))
+    let confirmation = plan.samples
+    try choose(.init(x: -13, y: 15))
+    try expect(plan.step == .review && plan.selection.horizontal == -0.13 && plan.selection.vertical == 0.15, "Wrong review")
+    plan.adjust(\.x, to: -40)
+    plan.adjust(\.y, to: 36)
+    try expect(plan.selection == .init(x: -35, y: 35), "Review exceeded slider bounds")
     plan.back()
-    plan.choose(35)
-    plan.back()
-    try expect(plan.current == 14 && plan.selection.y == -17, "Back did not restore coarse X")
-    plan.next()
-    try expect(plan.candidates.allSatisfy { abs($0.x) <= 35 }, "Fine choices exceeded slider bounds")
-    plan.back()
-    plan.back()
-    try expect(plan.step == .verticalFine && plan.selection.x == 0, "Back left a stale X shift")
-    print("PASS: calibration choices, fine tuning, review and back")
+    try expect(plan.samples == confirmation && plan.selection == .init(x: -13, y: 15), "Back lost a blind choice")
+    plan.next(keepAxis: true)
+    try expect(plan.selection == .init(y: 15), "No difference discarded a confirmed axis")
+
+    plan = CalibrationPlan(horizontal: 0.12, vertical: -0.35)
+    try choose(.init(x: 12, y: -35))
+    try expect(plan.samples.map(\.y).sorted() == [-35, -34, -33], "Duplicate or out-of-range fine choices")
+    plan.next(keepAxis: true)
+    plan.next(keepAxis: true)
+    try expect(plan.step == .review && plan.selection == .init(x: 12, y: -35), "No difference changed a saved shift")
+    plan = CalibrationPlan()
+    plan.next(keepAxis: true)
+    plan.next(keepAxis: true)
+    try expect(plan.selection == .init(), "No difference changed a new display")
+    print("PASS: blind A/B/C, fine steps, reshuffled confirmation, no difference, bounds and back")
     let gpu = try Renderer()
     try checkAxes(gpu)
     try checkMotion(gpu)
@@ -467,16 +484,19 @@ private func checkTiles(_ gpu: Renderer) throws {
     layer.drawableSize = CGSize(width: t.width, height: t.height)
     defer { panel.orderOut(nil); panel.close() }
     panel.orderFrontRegardless()
-    events(0.2)
+    try waitForPanel("The panel never became visible on the selected display.") {
+        panel.isVisible && panel.occlusionState.contains(.visible) &&
+        panel.screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? UInt32 == t.id
+    }
     guard panel.collectionBehavior.contains([.canJoinAllSpaces, .transient, .fullScreenAuxiliary, .ignoresCycle]),
           !panel.collectionBehavior.contains(.stationary) else {
         throw Failure("The overlay must hide in Mission Control and follow normal and full-screen Spaces.")
     }
-    guard panel.frame == t.frame, panel.screen == screen, panel.ignoresMouseEvents,
-          !panel.canBecomeKey, !panel.canBecomeMain, panel.isVisible,
-          layer.drawableSize == CGSize(width: t.width,height: t.height),
-          panel.occlusionState.contains(.visible) else {
-        throw Failure("Unexpected overlay geometry: \(panel.frame), \(layer.drawableSize)")
+    guard panel.ignoresMouseEvents, !panel.canBecomeKey, !panel.canBecomeMain else {
+        throw Failure("The correction panel can intercept mouse or keyboard input.")
+    }
+    guard panel.frame == t.frame, layer.drawableSize == CGSize(width: t.width, height: t.height) else {
+        throw Failure("Unexpected overlay geometry \(panel.frame), \(layer.drawableSize) for \(t.frame) at \(t.scale)x.")
     }
     let spec = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: Renderer.format, width:t.width,height:t.height,mipmapped:false)
     spec.usage = .shaderRead

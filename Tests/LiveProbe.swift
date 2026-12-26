@@ -3,6 +3,31 @@ import AppKit
 import Darwin
 import ScreenCaptureKit
 
+// Only compiled into the separate comparison bundle. A changed frame ends
+// when the main thread applies the patches, before WindowServer scanout.
+final class ProbeTiming {
+    static let shared = ProbeTiming()
+    private let lock = NSLock()
+    private var unchanged = [Double]()
+    private var updated = [Double]()
+
+    func record(_ start: UInt64, changed: Bool) {
+        let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+        lock.withLock {
+            if changed { updated.append(ms) } else { unchanged.append(ms) }
+        }
+    }
+
+    func report() {
+        let results = lock.withLock { [("scan", unchanged), ("apply", updated)] }
+        for (label, samples) in results where !samples.isEmpty {
+            let sorted = samples.sorted()
+            print(String(format: "%@ n=%d median=%.3f ms p95=%.3f ms", label,
+                         sorted.count, sorted[sorted.count / 2], sorted[(sorted.count * 95 - 1) / 100]))
+        }
+    }
+}
+
 // Both implementations run in the same signed test bundle, one at a time.
 // No Session or preferences. The external harness samples the reported PID.
 @MainActor final class LiveProbe: NSObject, NSApplicationDelegate {
@@ -12,18 +37,24 @@ import ScreenCaptureKit
 
     static func run(_ arguments: [String]) {
         let flags = arguments.dropFirst()
-        let reference = flags.contains("--live-probe-reference")
+        let mode = flags.first ?? ""
         let seconds = flags.contains("--short") ? 18 : 65
         let appURL = Bundle.main.bundleURL.resolvingSymlinksInPath()
         let stage = appURL.deletingLastPathComponent()
         guard flags.count == (seconds == 18 ? 2 : 1),
-              flags.contains(reference ? "--live-probe-reference" : "--live-probe"),
+              ["--live-probe", "--live-probe-reference", "--live-probe-adaptive", "--request-access", "--check-access"].contains(mode),
               Bundle.main.bundleIdentifier == "local.oledtrim.tilesprobe",
               appURL.lastPathComponent == "OLEDTrim Tile Test.app",
               stage.lastPathComponent.hasPrefix("OLEDTrimTiles."),
               ["/tmp", "/private/tmp"].contains(stage.deletingLastPathComponent().path) else {
-            print("Usage: run the comparison bundle with --live-probe or --live-probe-reference [--short]")
+            print("Use --live-probe, --live-probe-adaptive or --live-probe-reference [--short], --check-access or --request-access.")
             exit(2)
+        }
+        if mode == "--request-access" || mode == "--check-access" {
+            _ = NSApplication.shared
+            let granted = CGPreflightScreenCaptureAccess() || (mode == "--request-access" && CGRequestScreenCaptureAccess())
+            print(granted ? "Screen Recording allowed" : "Screen Recording permission needed")
+            exit(granted ? 0 : 1)
         }
         do {
             guard let owner = try SingleInstance.acquire() else {
@@ -39,7 +70,7 @@ import ScreenCaptureKit
                 _exit(124)
             }
             Task { @MainActor in
-                do { try await probe.start(reference: reference, seconds: seconds) }
+                do { try await probe.start(mode: mode, seconds: seconds) }
                 catch { probe.finish(error) }
             }
             withExtendedLifetime((owner, probe)) { app.run() }
@@ -92,7 +123,7 @@ import ScreenCaptureKit
 
     @objc private func cancel() { finish(Failure("Live comparison stopped by the user.")) }
 
-    private func start(reference: Bool, seconds: Int) async throws {
+    private func start(mode: String, seconds: Int) async throws {
         let targets = Target.available()
         guard targets.count == 1, let target = targets.first else {
             throw Failure("A live probe requires exactly one eligible external display.")
@@ -104,12 +135,13 @@ import ScreenCaptureKit
         try await prepareControls(on: target)
         try checkOverlay()
         let gpu = try Renderer()
-        let options = Options(offset: 0.14, pixels: Float(target.scale), overlay: 1, split: 0, horizontal: 0)
+        let options = Options(offset: 0.14, pixels: Float(target.scale), overlay: 1,
+                              adaptive: mode == "--live-probe-adaptive" ? 1 : 0)
         let capture: any CaptureJob
-        if reference { capture = ReferenceLive(target, gpu, options) }
+        if mode == "--live-probe-reference" { capture = ReferenceLive(target, gpu, options) }
         else { capture = Live(target, gpu, options) }
         job = capture
-        print("START", reference ? "reference" : "tiles", "pid=\(getpid()) display=\(target.id) seconds=\(seconds)")
+        print("START", mode, "pid=\(getpid()) display=\(target.id) seconds=\(seconds)")
         fflush(stdout)
         DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(8)) { [weak self] in
             guard let self, !self.started else { return }
@@ -149,6 +181,7 @@ import ScreenCaptureKit
             print("FAIL capture stopped before the comparison completed")
             exit(1)
         }
+        ProbeTiming.shared.report()
         print("DONE pid=\(getpid())")
         exit(0)
     }

@@ -81,6 +81,9 @@ struct StatusControls: View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(spacing: 8) {
                 SessionMessages(session: session)
+                if session.canRetry { Button("Retry") { session.retry() } }
+                if session.trialSeconds > 0 { TrialBar(session: session) }
+                ModePicker(session: session)
                 ShiftControl(session: session, axis: .vertical, compact: true)
                 ShiftControl(session: session, axis: .horizontal, compact: true)
                 if session.zeroShift {

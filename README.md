@@ -4,15 +4,15 @@ OLEDTrim is an experimental menu bar app for Apple silicon Macs. It reduces colo
 
 **This project was entirely vibe-coded with Codex.** The original Windows project is [oguz463/OLEDTextFix](https://github.com/oguz463/OLEDTextFix).
 
-**OLEDTrim 0.6.0** can correct several external displays at once. Each display has its own switch and calibration. Recognized displays resume their last saved state when reconnected. New displays start **off** with **both shifts at zero**.
+**OLEDTrim 0.7.0 · build 22** adds an optional Adaptive filter, blind A/B/C calibration, independent RGB adjustments and automatic retries after wake. Each external display has its own settings. Existing profiles keep Classic rendering. New displays start **off** with **zero correction**.
 
 ## Download and install
 
-[**Download OLEDTrim 0.6.0 for Apple silicon**](https://github.com/MakarovS96/OLEDTrim/releases/download/v0.6.0/OLEDTrim-0.6.0.zip) · [Release notes](https://github.com/MakarovS96/OLEDTrim/releases/tag/v0.6.0) · [All releases](https://github.com/MakarovS96/OLEDTrim/releases)
+[**Download OLEDTrim 0.7.0 for Apple silicon**](https://github.com/MakarovS96/OLEDTrim/releases/download/v0.7.0/OLEDTrim-0.7.0.zip) · [Release notes](https://github.com/MakarovS96/OLEDTrim/releases/tag/v0.7.0) · [All releases](https://github.com/MakarovS96/OLEDTrim/releases)
 
-The ZIP contains **OLEDTrim.app** (version 0.6.0, build 20). You can also [build from source](#build-and-test).
+The ZIP contains **OLEDTrim.app** (version 0.7.0, build 22). You can also [build it from source](#build-and-test).
 
-ZIP SHA-256 `3faf78985fd78cebb076552f8c008c46b31ba297a380ed8d613166b8df22c760`
+ZIP SHA-256 `86e052ef19b5551490ed57b0570b832990b895fc34a6d2abf3950651beede3d7`
 
 - Requires Apple silicon and macOS 14.4 or later.
 - Use external displays in extended desktop mode with rotation off. OLEDTrim excludes the built-in screen.
@@ -26,11 +26,11 @@ Click the OLEDTrim menu bar icon or open **OLEDTrim Settings…**. The list show
 
 - **Use a display’s switch** to start or stop its filter. Several filters can run together. The heading shows how many displays have correction on.
 - **Click a display name** to edit its settings. The blue icon marks the display you are editing. Selecting another display leaves all filters running. In the menu bar panel, click the selected name again to collapse its controls.
-- **Adjust each display separately.** The top slider controls vertical shift and the second controls horizontal shift. The preset, both shifts and **Right half only** belong to the selected display.
+- **Adjust each display separately.** The top slider controls vertical shift and the second controls horizontal shift. The mode, preset, both shifts, RGB offsets and **Right half only** belong to the selected display.
 
 You can change resolution or HiDPI scale without editing a configuration file. OLEDTrim checks that the screen geometry and backing buffer agree before drawing.
 
-A new profile starts with correction **off**, **Custom** selected, both shifts at **0.00 pt** and **Right half only** off. At zero shift, enabling capture leaves the image unchanged. Pick a preset or [calibrate](#calibrate) to see the effect. Existing profiles keep their saved settings, including any previous TYPEC calibration.
+A new profile starts with correction **off**, **Classic** and **Custom** selected, both shifts and all channel offsets at **0.00 pt** and **Right half only** off. With every offset at zero, enabling capture leaves the image unchanged. Pick a preset or [calibrate](#calibrate) to see the effect. Existing profiles keep their saved settings, including any previous TYPEC calibration.
 
 ### Display identity and reconnecting
 
@@ -39,16 +39,23 @@ A new profile starts with correction **off**, **Custom** selected, both shifts a
 - If a screen has no usable identity or several online screens report the same identity, each gets a temporary profile. You can adjust them independently while connected. They start off at zero and require manual setup after disconnecting or quitting.
 - When upgrading from 0.3.x, the previous APT0322 settings are reserved for the original vendor and model (1556 and 802). Connecting a different model will not import that calibration.
 - Unplugging a monitor closes its overlay and stops its capture. Other monitors keep their own settings and on/off states. When a recognized display returns, OLEDTrim restores its last confirmed state even through another port, after sleep or after an app restart. The display you are editing can be different. To keep a missing monitor off, click **Cancel** next to its **Waiting to resume** row.
+- Starting with build 21, a screen or Mac going to sleep preserves each confirmed switch even if the capture stream stops just before the sleep notification. If an earlier build saved **Off** during sleep, turn that display on once to restore the preference.
 - Rotation, mirroring and unsupported display modes pause capture. Returning to a compatible mode allows automatic recovery. A manual stop in OLEDTrim or macOS keeps correction off until you enable it again.
-- If capture fails to start, resolve the error and enable that display manually. A failure on one display leaves the others running. An unexplained stop on a connected screen requires manual confirmation because it may have been a user request.
+- When a previously enabled display returns before its capture stream is ready, OLEDTrim retries known temporary startup errors after 1, 2 and 4 seconds. After three unsuccessful retries it shows **Paused**. Choose **Retry** or turn off that display to cancel auto-resume. New activations, permission denials and unexplained stops require manual action. Other displays keep running.
+
+## Compare correction modes
+
+**Classic** uses the same symmetric channel shifts as 0.6.0. **Adaptive** shifts green less on moderate edges to preserve more of the original text brightness. It approaches Classic on strong edges. The best result depends on the panel.
+
+Choose a mode in the menu bar panel or Settings to save it directly. For a timed comparison, enable correction with a nonzero main shift and click **Try Adaptive for 15s** or **Try Classic for 15s** in Settings. **Keep** saves the temporary mode and any edits made to that display during the trial. **Revert** discards them. The trial also ends without saving on timeout, closing Settings, starting calibration, changing displays, losing capture or going to sleep.
 
 ## Calibrate
 
 The preview and wizard use locally generated text. You can calibrate with live correction off, without granting Screen Recording access. Sit at your usual reading distance. Judge the physical screen directly because a screenshot can show the compensating colors in isolation.
 
 1. Select a display and choose **Calibration…** in the menu bar panel or **Calibrate…** in the main window. Compare the horizontal strokes of E and H, the digits 808 and the edges of thin vertical lines.
-2. Choose the sample with the least color fringing while keeping the text sharp. Refine the vertical shift, then compare and refine the horizontal shift. The fine steps let you adjust by 0.01 pt. Choose **Use Zero** for either axis if correction adds color or softens the text.
-3. Review the result against the original on both backgrounds. Apply to save the two shifts for that display. Cancel or switch displays to discard the trial values. Applying a calibration leaves the on/off setting unchanged.
+2. Switch between **A**, **B** and **C** at the same location. The wizard hides the numbers and shuffles the samples. Pick the clearest edges and choose **Continue**. Compare fine adjustments 0.01 pt apart and repeat your choice with the letters shuffled. **No Difference** retains the starting value for this axis. Repeat for the other axis.
+3. Use **Show original** to compare against unfiltered text on both backgrounds. Review reveals both shifts and allows manual adjustment. **Apply** saves the two shifts and preserves the mode, RGB offsets and on/off state. **Cancel** or switching displays discards your choices.
 4. Enable right-half comparison, turn on correction, and move a text window across the center of the display. Check slow scrolling and video playback. Turn off comparison to extend correction across the screen.
 
 ### Presets and manual adjustment
@@ -62,7 +69,13 @@ The preview and wizard use locally generated text. You can calibrate with live c
 
 These presets are suggestions. OLEDTrim does not identify the physical subpixel layout from the model name. Positive shifts move red and blue right or down, and green in the opposite direction. Changing the sign reverses that axis. The app limits each shift to ±0.35 screen points. A shift of 0.14 uses 0.14 backing pixels at 1× and 0.28 at 2×. The final physical displacement can vary with display scaling.
 
-**Reset** sets both shifts to zero, selects **Custom** and turns off split view for just the display you are editing. It preserves the on/off state. To stop screen capture, turn off that display’s switch. Zero shift and right-half mode leave capture running.
+### Advanced channel offsets
+
+Open **Advanced** in Settings to adjust horizontal and vertical sampling independently for red, green and blue. Positive values sample farther right or down, moving the visible channel left or up. These offsets add to the main correction, even when both main sliders are zero. Each channel can sample up to one backing pixel away along either axis.
+
+**Starting points** offers experimental horizontal offsets for a QD-OLED triangle and two WOLED layouts (RWBG and RGWB). They are visual trials. OLEDTrim has no separate white channel and does not detect the subpixel layout. Use **Clear Offsets** to remove only these adjustments. Choosing a named panel preset also clears channel offsets.
+
+**Reset** restores Classic, zero shifts and channel offsets, **Custom** and full-display correction for the selected display. It preserves the on/off state. To stop screen capture, turn off that display’s switch.
 
 ## Menu bar and startup
 
@@ -106,6 +119,31 @@ The shader in `Sources/Trim.metal` checks saturation before interpolating in lin
 When macOS hides the overlay, OLEDTrim detaches the layer tree and discards pending frames. After Mission Control it stops the previous stream and starts a fresh one. The initial overlay stays transparent during the settling interval. Late GPU completions from the retired stream cannot repopulate it.
 
 Memory use depends on how much of the screen needs correction. A dense page can occupy almost every tile, and Core Animation can briefly retain replaced surfaces. Checksums can collide. Slight channel changes can also keep an area transparent longer than the threshold used in 0.4.2. If the system omits a changed region from an otherwise valid report, stale content may remain until the next full scan. The periodic check requires a fresh input frame.
+
+### Testing in 0.7.0
+
+Build 22 passed 65 simulated lifecycle checks. The Classic path matched 0.6.0 across 93,292,280 BGRA bytes with no channel offsets. The Metal tests also cover Adaptive, independent RGB offsets, saturated edges and tile invalidation when settings change on a stationary screen.
+
+On a TYPEC display at 4096 × 2560 and 120 Hz, a temporary comparison app ran each mode for 18 seconds with Y +0.14 pt, X zero, full-screen correction and no channel offsets. A separate app displayed a stationary text column beside another moving at 30 Hz. The seven physical footprint samples per mode cover the probe process only.
+
+| Mode | Median footprint | Peak footprint | Median scan | 95th percentile scan |
+| --- | ---: | ---: | ---: | ---: |
+| Classic | 155.3 MiB | 156.5 MiB | 2.877 ms | 4.843 ms |
+| Adaptive | 155.1 MiB | 156.4 MiB | 3.205 ms | 4.970 ms |
+
+Scan time covers processing passes without a tile update. It excludes capture latency, the motion hold and display scanout. These two short runs do not establish a speed or memory advantage. On a separate synthetic full-screen text chart, restoring all 160 tiles after motion took a median of 7.98 ms in Classic and 8.16 ms in Adaptive. Some restorations exceeded the 8.33 ms interval at 120 Hz.
+
+#### Installed build 22
+
+On the same display, the installed app restored correction after display sleep. After leaving Mission Control, text remained aligned to the pixel. Closing the test windows left no residual pixels in the areas sampled about 0.8 and 3.2 seconds later. The trial reverted on timeout and cancelling calibration preserved the saved profile.
+
+| Workload | Classic median | Adaptive median |
+| --- | ---: | ---: |
+| Moving text | 172.9 MiB | 176.6 MiB |
+| Full-screen 4K video at 120 fps | 171.8 MiB | 175.5 MiB |
+| Paused video | 211.6 MiB | 215.3 MiB |
+
+These figures cover the app's physical footprint in short sequential runs. The same process peaked at 384.1 MiB during an interval that included settings and calibration. The test did not isolate the cause. In each mode the player missed one timestamp on the first 6.1-second pass and none on replay. The test did not measure physical frame drops or the filter's capture rate.
 
 ### Testing in 0.6.0
 
@@ -225,18 +263,21 @@ bash Tools/check-pixels.sh /path/to/OLEDTrim-0.4.2
 
 For a hardware check, enable two monitors with different shifts. Turn on **Right half only** for just one monitor and verify that switching the editor leaves both filters unchanged. Unplug one monitor, keep editing the other and reconnect the first through a different port. Verify that its own settings and filter return. Repeat after turning that filter off and verify it stays off. Compare text and video on each physical panel.
 
+For the sleep check, wait until correction is active, let the display sleep without unplugging it and wake it. Check that the same shift returns and only one overlay appears. Repeat after stopping capture in Control Center. The switch should stay off.
+
 ### Live comparison without replacing the installed app
 
-From a Git checkout containing commit `cea79bb` (0.4.2), build a temporary comparison app. Stop correction in the installed app and connect exactly one eligible external display. The probe requires existing Screen Recording access. Both modes use a vertical shift of +0.14 pt, no horizontal shift and full-display correction. Neither mode edits the installed profile.
+From a Git checkout containing commit `cea79bb` (0.4.2), build a temporary comparison app. Stop correction in the installed app and connect exactly one eligible external display. The probe has its own Screen Recording permission. Use `--request-access` if needed. The probes use a vertical shift of +0.14 pt, no horizontal shift and full-display correction. They leave the installed profile alone.
 
 ```sh
 app="$(bash Tools/build-comparison.sh)"
 probe="$app/Contents/MacOS/OLEDTrim"
-"$probe" --live-probe-reference --short
+"$probe" --check-access
 "$probe" --live-probe --short
+"$probe" --live-probe-adaptive --short
 ```
 
-Each short run lasts 18 seconds. Use the PID printed at startup to sample `vmmap -summary` after `READY`. For a fixed background, start `bash Tools/check-mission-control.sh --samples` in another terminal before running the pair. Use `--moving-samples` for a stationary left column and a moving right column at 30 Hz. Both pages close after 45 seconds.
+Each short run lasts 18 seconds. The probe prints timings for scans without updates and for passes that apply tiles on the main thread. Use the PID printed at startup to sample `vmmap -summary` after `READY`. For a fixed background, start `bash Tools/check-mission-control.sh --samples` in another terminal before running the pair. Use `--moving-samples` for a stationary left column and a moving right column at 30 Hz. Both pages close after 45 seconds. The older full-frame reference remains available with `--live-probe-reference --short`.
 
 For Mission Control, omit `--short` for a 65-second session and add `--comparison` to the check below. Use a fresh session for each check. The production app has no live probe entry point.
 
@@ -262,6 +303,10 @@ To repeat the check by hand, follow these steps.
 4. Open different text elsewhere. Confirm that the new letters receive correction and the previous area stays clear. Close the second window and check the background again.
 
 Repeat with a quick exit. A stationary image can look correct even when the layer has stopped updating. A missing layer can also leave a clean background, so both the clear area and the new text matter. Check that switching apps hides settings and that **Show OLEDTrim** brings them back.
+
+## Design references
+
+[FreeRetina](https://github.com/redbasecap/FreeRetina) inspired the blind comparison and bounded recovery workflow. The [historical public version of PureType](https://github.com/Master-Antonio/Puretype/tree/83062d982ca657d099a7af0a3782619bde9f6ff2) informed the investigation of luminance and panel layouts. OLEDTrim implements these ideas independently in Swift and Metal. The filter uses the green contribution from the [linear Display P3 luminance matrix](https://www.w3.org/TR/css-color-4/#color-conversion-code).
 
 ## Contributing
 

@@ -106,6 +106,17 @@ private final class TileCanvas {
     }
 }
 
+enum CaptureStartupError: LocalizedError {
+    case displayUnavailable, firstFrameTimeout
+
+    var errorDescription: String? {
+        switch self {
+        case .displayUnavailable: return "The selected display is not ready for capture."
+        case .firstFrameTimeout: return "No frame received. Check Screen Recording access and try again."
+        }
+    }
+}
+
 // A terminal frame alone cannot tell us whether the user clicked Stop Sharing.
 struct UnconfirmedStop: LocalizedError {
     var errorDescription: String? {
@@ -157,6 +168,9 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
     private var pendingRects: [CGRect]?
     private var freshInput = false
     private(set) var isDrawing = false
+    #if LIVE_COMPARISON
+    private var scanStart: UInt64 = 0
+    #endif
     private var redrawPending = false
     private var textures: CaptureTextures?
     private var tiles: TileRenderer?
@@ -367,6 +381,9 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
             tiles = grid
             let input = try Input(buffer, cache)
             let now = DispatchTime.now()
+            #if LIVE_COMPARISON
+            scanStart = now.uptimeNanoseconds
+            #endif
             let cmd = try grid.scan(input.texture, options, repeated: !freshInput,
                                     dirtyRects: pendingRects,
                                     nowMS: now.uptimeNanoseconds / 1_000_000)
@@ -418,12 +435,19 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     private func publish(_ patches: [TilePatch], canConfirm: Bool) {
+        #if LIVE_COMPARISON
+        let start = scanStart
+        if patches.isEmpty { ProbeTiming.shared.record(start, changed: false) }
+        #endif
         if patches.isEmpty && (confirmed || !canConfirm) {
             return complete(canConfirm: canConfirm)
         }
         DispatchQueue.main.async { [weak self] in
             guard let self, self.canDraw else { return }
             self.canvas.apply(patches)
+            #if LIVE_COMPARISON
+            if !patches.isEmpty { ProbeTiming.shared.record(start, changed: true) }
+            #endif
             self.work.async { [weak self] in self?.complete(canConfirm: canConfirm) }
         }
     }
@@ -505,8 +529,9 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
         guard !ended, visibility.permits(generation) else { return }
         guard Target.available().contains(target),
-              let screen = content.displays.first(where: { $0.displayID == target.id }),
-              let own = content.applications.first(where: { $0.processID == getpid() })
+              let screen = content.displays.first(where: { $0.displayID == target.id })
+        else { throw CaptureStartupError.displayUnavailable }
+        guard let own = content.applications.first(where: { $0.processID == getpid() })
         else { throw Failure("Could not capture the selected display while excluding OLEDTrim.") }
         // Exclude our process, including any overlay created AFTER this point.
         let filter = SCContentFilter(display: screen, excludingApplications: [own], exceptingWindows: [])

@@ -145,6 +145,7 @@ import SwiftUI
 
     func windowWillClose(_ notification: Notification) {
         guard notification.object as? NSWindow === window, !quitting else { return }
+        session.cancelTrial()
         session.calibrationTarget = nil
         DispatchQueue.main.async { [weak self] in
             guard let self, !self.quitting, !self.window.isVisible else { return }
@@ -221,9 +222,11 @@ import SwiftUI
         session.checkDisplay()
     }
 
-    @objc func suspend() {
+    @objc func suspend(_ notification: Notification) {
         resumeTask?.cancel()
-        session.suspend()
+        let sleeping = notification.name == NSWorkspace.screensDidSleepNotification
+                    || notification.name == NSWorkspace.willSleepNotification
+        session.suspend(forSleep: sleeping)
     }
 
     @objc func resume() {

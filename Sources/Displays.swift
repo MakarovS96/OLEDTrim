@@ -99,6 +99,13 @@ enum PanelPreset: String, CaseIterable, Codable {
     }
 }
 
+// Additional sample offsets in screen points, relative to the base shift.
+struct ChannelTrims: Codable, Equatable {
+    var red = SIMD2<Double>.zero
+    var green = SIMD2<Double>.zero
+    var blue = SIMD2<Double>.zero
+}
+
 struct DisplayProfile: Codable, Equatable {
     static let shiftRange = -0.35...0.35
     static let shiftStep = 0.01
@@ -110,6 +117,9 @@ struct DisplayProfile: Codable, Equatable {
     var reverse = false
     var split = false
     var enabled = false
+    // Missing keys in v1 profiles preserve the exact Classic rendering path.
+    var adaptive: Bool?
+    var trims: ChannelTrims?
 
     static func limited(_ number: Double) -> Double {
         number.isFinite ? min(shiftRange.upperBound, max(shiftRange.lowerBound, number)) : 0
@@ -119,6 +129,7 @@ struct DisplayProfile: Codable, Equatable {
         preset = value
         // These are starting points for a visual comparison, not panel detection.
         guard value != .custom else { return }
+        trims = nil
         horizontal = value == .woled ? 0.10 : 0
         vertical = value == .qdOLED ? 0.14 : 0
         reverse = false

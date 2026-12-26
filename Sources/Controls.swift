@@ -49,7 +49,7 @@ extension Session {
         return "Connect an external display"
     }
 
-    var zeroShift: Bool { target != nil && horizontalShift == 0 && verticalShift == 0 }
+    var zeroShift: Bool { target != nil && horizontalShift == 0 && verticalShift == 0 && trims == ChannelTrims() }
 
     func displayDetails(_ screen: Target) -> String {
         let scale = String(format: "%g×", Double(screen.scale))
@@ -243,6 +243,97 @@ struct ShiftControl: View {
     }
 }
 
+struct ModePicker: View {
+    @ObservedObject var session: Session
+
+    var body: some View {
+        Picker("Correction mode", selection: $session.adaptive) {
+            Text("Classic").tag(false)
+            Text("Adaptive").tag(true)
+        }.pickerStyle(.segmented).labelsHidden()
+            .help("Adaptive shifts green less to preserve the brightness of text edges.")
+    }
+}
+
+private struct ChannelEditor: View {
+    @ObservedObject var session: Session
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack {
+                Text("Channel offsets").fontWeight(.medium)
+                Spacer()
+                Menu("Starting points") {
+                    Button("QD-OLED · Red left, blue right") {
+                        session.trims = ChannelTrims(red: [-0.04, 0], blue: [0.04, 0])
+                    }
+                    Button("WOLED · RWBG") {
+                        session.trims = ChannelTrims(red: [-0.06, 0], green: [0.06, 0], blue: [0.02, 0])
+                    }
+                    Button("WOLED · RGWB") {
+                        session.trims = ChannelTrims(red: [-0.06, 0], green: [-0.02, 0], blue: [0.06, 0])
+                    }
+                }.fixedSize()
+                Button("Clear Offsets") { session.trims = ChannelTrims() }
+                    .disabled(session.trims == ChannelTrims())
+            }
+            Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 5) {
+                GridRow {
+                    Color.clear.frame(width: 1, height: 1)
+                    Text("Horizontal").foregroundStyle(.secondary)
+                    Text("Vertical").foregroundStyle(.secondary)
+                }
+                row("Red", .red, \.red)
+                row("Green", .green, \.green)
+                row("Blue", .blue, \.blue)
+            }
+            Text("Experimental offsets add to the main shifts. Positive values sample farther right or down. The filter cannot control white subpixels separately.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }.padding(.top, 6)
+    }
+
+    private func row(_ label: String, _ color: Color, _ key: WritableKeyPath<ChannelTrims, SIMD2<Double>>) -> some View {
+        GridRow {
+            HStack(spacing: 6) {
+                Circle().fill(color).frame(width: 8, height: 8)
+                Text(label)
+            }.frame(width: 82, alignment: .leading)
+            ForEach(0..<2, id: \.self) { index in
+                let value = Binding<Double>(
+                    get: { session.trims[keyPath: key][index] },
+                    set: { session.trims[keyPath: key][index] = DisplayProfile.limited($0) }
+                )
+                HStack(spacing: 6) {
+                    Slider(value: value, in: DisplayProfile.shiftRange, step: DisplayProfile.shiftStep)
+                        .accessibilityLabel(label + (index == 0 ? " horizontal offset" : " vertical offset"))
+                    Text(shiftText(value.wrappedValue)).monospacedDigit()
+                        .frame(width: 64, alignment: .trailing)
+                    Stepper(label + (index == 0 ? " horizontal offset" : " vertical offset"),
+                            value: value, in: DisplayProfile.shiftRange, step: DisplayProfile.shiftStep)
+                        .labelsHidden()
+                }.controlSize(.small)
+            }
+        }
+    }
+}
+
+struct TrialBar: View {
+    @ObservedObject var session: Session
+
+    var body: some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(session.adaptive ? "Trying Adaptive" : "Trying Classic").fontWeight(.semibold)
+                Text("Reverts in \(session.trialSeconds)s").font(.caption).monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("Revert") { session.cancelTrial() }
+            Button("Keep") { session.keepTrial() }.buttonStyle(.borderedProminent)
+        }
+    }
+}
+
 private struct Tuning: View {
     @ObservedObject var session: Session
     let login: LoginItem
@@ -270,6 +361,16 @@ private struct Tuning: View {
         VStack(alignment: .leading, spacing: 10) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
+                    Text("Mode").fontWeight(.medium)
+                    Spacer()
+                    ModePicker(session: session).frame(width: 220)
+                    if session.running && session.trialSeconds == 0 {
+                        Button(session.adaptive ? "Try Classic for 15s" : "Try Adaptive for 15s") {
+                            session.tryOtherMode()
+                        }.disabled(session.verticalShift == 0 && session.horizontalShift == 0)
+                    }
+                }
+                HStack {
                     Text("Panel preset").fontWeight(.medium)
                     Spacer()
                     presetPicker.pickerStyle(.segmented).frame(width: 410)
@@ -278,6 +379,8 @@ private struct Tuning: View {
                     .fixedSize(horizontal: false, vertical: true)
                 ShiftControl(session: session, axis: .vertical)
                 ShiftControl(session: session, axis: .horizontal)
+                Divider()
+                DisclosureGroup("Advanced") { ChannelEditor(session: session) }
                 Divider()
                 HStack {
                     Toggle("Right half only", isOn: $session.split)
@@ -313,6 +416,9 @@ private struct CorrectionStatus: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 4)
+            if session.canRetry {
+                Button("Retry") { session.retry() }.controlSize(.large)
+            }
             Button(session.toggleTitle) { session.paused ? session.cancelResume() : session.toggle() }
                 .buttonStyle(.borderedProminent).controlSize(.large)
                 .disabled(!session.canToggle && !session.paused)
@@ -341,7 +447,7 @@ struct Controls: View {
                 dashboard
             }
         }
-        .frame(width: 672, height: min(646, max(380, availableHeight - 56)))
+        .frame(width: 672, height: min(750, max(380, availableHeight - 56)))
         .background(Palette.background).tint(Color.blue)
     }
 
@@ -357,7 +463,8 @@ struct Controls: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     if !session.displays.isEmpty {
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 284), spacing: 10)], spacing: 8) {
+                        let columns: GridItem.Size = session.displays.count == 1 ? .flexible() : .adaptive(minimum: 284)
+                        LazyVGrid(columns: [GridItem(columns, spacing: 10)], spacing: 8) {
                             ForEach(session.displays) { screen in
                                 DisplayRow(session: session, screen: screen) {
                                     session.selectDisplay(screen.id)
@@ -386,7 +493,10 @@ struct Controls: View {
                 }.frame(width: 620).padding(.vertical, 12)
             }
             Divider()
-            CorrectionStatus(session: session).padding(.horizontal, 26).padding(.vertical, 16)
+            Group {
+                if session.trialSeconds > 0 { TrialBar(session: session) }
+                else { CorrectionStatus(session: session) }
+            }.padding(.horizontal, 26).padding(.vertical, 16)
         }
     }
 }

@@ -16,13 +16,19 @@ import AppKit
     private let available: @MainActor () -> [Target]
     private let connected: @MainActor (String) -> Bool
     private let permission: @MainActor (Bool) -> Bool
+    private let retryWait: DisplayCapture.RetryWait
     private let makeJob: Factory
 
     @Published private(set) var original: NSImage
     @Published private(set) var preview: NSImage
     @Published private(set) var previewError = ""
     @Published private(set) var displays: [Target] = []
-    @Published var calibrationTarget: Target?
+    @Published var calibrationTarget: Target? {
+        didSet { if calibrationTarget != nil { cancelTrial() } }
+    }
+    @Published private(set) var trialSeconds = 0
+    private var trial: DisplayProfile?
+    private var trialTimer: Task<Void, Never>?
     private var captures: [CGDirectDisplayID: DisplayCapture] = [:]
     private var selected: DisplayCapture?
     private var selectionNotice = ""
@@ -32,6 +38,7 @@ import AppKit
     var displayChanged: (() -> Void)?
 
     private func notify() {
+        if !running { cancelTrial() }
         objectWillChange.send()
         statusChanged?()
     }
@@ -76,10 +83,16 @@ import AppKit
     func canToggle(_ screen: Target) -> Bool { !suspended && capture(for: screen) != nil }
     func permissionMissing(for screen: Target) -> Bool { capture(for: screen)?.permissionMissing == true }
 
+    var canRetry: Bool {
+        guard let selected else { return false }
+        return !suspended && selected.profile.enabled && !selected.engaged && !selected.retrying
+    }
+
     func stateTitle(_ screen: Target) -> String {
         guard let item = capture(for: screen) else { return "Unavailable" }
         if item.running { return item.profile.split ? "Right half" : "On" }
         if item.engaged { return "Starting…" }
+        if item.retrying { return "Retrying…" }
         if item.permissionMissing { return "Permission needed" }
         if item.profile.enabled { return "Paused" }
         return item.notice.isEmpty ? "Off" : "Check settings"
@@ -87,7 +100,7 @@ import AppKit
 
     // MARK: - Selected display and settings
 
-    private var profile: DisplayProfile { selected?.profile ?? store.current ?? DisplayProfile(name: "") }
+    private var profile: DisplayProfile { trial ?? selected?.profile ?? store.current ?? DisplayProfile(name: "") }
     var target: Target? { selected?.target }
     var displayConnected: Bool { selected != nil || unsupported }
     var temporaryDisplay: Bool { selected != nil && selected?.key == nil }
@@ -114,6 +127,9 @@ import AppKit
          permission: @escaping @MainActor (Bool) -> Bool = { interactive in
              CGPreflightScreenCaptureAccess() || (interactive && CGRequestScreenCaptureAccess())
          },
+         retryWait: @escaping DisplayCapture.RetryWait = { seconds in
+             try await Task.sleep(nanoseconds: seconds * 1_000_000_000)
+         },
          previewSample: @escaping PreviewSample = { gpu, bytes, options in
              try gpu.sample(bytes, Int(TestStrip.size.width * CGFloat(options.pixels)),
                             Int(TestStrip.size.height * CGFloat(options.pixels)), options)
@@ -124,6 +140,7 @@ import AppKit
         self.available = available
         self.connected = connected
         self.permission = permission
+        self.retryWait = retryWait
         self.makeJob = makeJob
         store = ProfileStore(preferences)
         let sample = TestStrip()
@@ -136,6 +153,19 @@ import AppKit
     }
 
     var preset: PanelPreset { profile.preset }
+    var adaptive: Bool {
+        get { profile.adaptive == true }
+        set { adjust { $0.adaptive = newValue ? true : nil } }
+    }
+    var trims: ChannelTrims {
+        get { profile.trims ?? ChannelTrims() }
+        set {
+            adjust {
+                $0.preset = .custom
+                $0.trims = newValue == ChannelTrims() ? nil : newValue
+            }
+        }
+    }
     var verticalShift: Double {
         get { profile.vertical }
         set {
@@ -176,11 +206,61 @@ import AppKit
 
     private func adjust(_ edit: (inout DisplayProfile) -> Void) {
         guard let selected else { return }
-        var value = selected.profile
+        if calibrationTarget != nil { calibrationTarget = nil }
+        var value = profile
         edit(&value)
-        selected.adjust(value)
+        if trial != nil {
+            trial = value
+            selected.previewAdjustment(value)
+        } else {
+            selected.adjust(value)
+        }
         refreshPreview()
         notify()
+    }
+
+    // Only Keep commits the draft. Closing the settings window, changing
+    // displays or losing capture cannot leave a temporary filter saved.
+    func tryOtherMode() {
+        guard running, trial == nil, calibrationTarget == nil else { return }
+        trial = profile
+        trialSeconds = 15
+        adaptive.toggle()
+        trialTimer = Task { [weak self] in
+            let deadline = DispatchTime.now().uptimeNanoseconds + 15_000_000_000
+            for seconds in (0..<15).reversed() {
+                let nextTick = deadline - UInt64(seconds) * 1_000_000_000
+                let now = DispatchTime.now().uptimeNanoseconds
+                if nextTick > now {
+                    do { try await Task.sleep(nanoseconds: nextTick - now) } catch { return }
+                }
+                guard let self, !Task.isCancelled, self.trial != nil else { return }
+                if seconds == 0 { self.cancelTrial() }
+                else { self.trialSeconds = seconds }
+            }
+        }
+    }
+
+    func cancelTrial() {
+        guard trial != nil else { return }
+        endTrial()
+        selected?.previewAdjustment(nil)
+        refreshPreview()
+        statusChanged?()
+    }
+
+    private func endTrial() {
+        trialTimer?.cancel()
+        trialTimer = nil
+        trial = nil
+        trialSeconds = 0
+    }
+
+    func keepTrial() {
+        guard let trial, running, let selected else { return }
+        selected.adjust(trial)
+        endTrial()
+        statusChanged?()
     }
 
     func setPreset(_ preset: PanelPreset) { adjust { $0.use(preset) } }
@@ -189,6 +269,7 @@ import AppKit
         guard let current = target else { return }
         checkDisplay()
         guard target == current else { return }
+        guard horizontal != horizontalShift || vertical != verticalShift else { return }
         adjust {
             $0.preset = .custom
             $0.horizontal = DisplayProfile.limited(horizontal)
@@ -211,10 +292,12 @@ import AppKit
     // Wizard candidates never change the active filter or preferences.
     func calibrationPreview(horizontal: Double, vertical: Double) async -> NSImage? {
         guard let display = target, !Task.isCancelled else { return nil }
-        if horizontal == 0 && vertical == 0 { return original }
+        if horizontal == 0 && vertical == 0 && trims == ChannelTrims() { return original }
         let sample = strip
-        let options = Options(offset: Float(DisplayProfile.limited(vertical)), pixels: Float(display.scale),
-                              horizontal: Float(DisplayProfile.limited(horizontal)))
+        var candidate = profile
+        candidate.horizontal = DisplayProfile.limited(horizontal)
+        candidate.vertical = DisplayProfile.limited(vertical)
+        let options = candidate.options(scale: display.scale)
         let bytes: [UInt8]? = await withCheckedContinuation { continuation in
             previewQueue.async { [renderer, previewSample] in
                 continuation.resume(returning: try? previewSample(renderer, sample.original, options))
@@ -240,8 +323,7 @@ import AppKit
     private func renderPreview() {
         previewBusy = true
         let revision = previewRevision
-        let options = Options(offset: Float(verticalShift), pixels: Float(target?.scale ?? 2),
-                              horizontal: Float(horizontalShift))
+        let options = profile.options(scale: target?.scale ?? 2)
         let input = strip.original
         previewQueue.async { [weak self, renderer, previewSample] in
             let result = Result { try previewSample(renderer, input, options) }
@@ -275,6 +357,7 @@ import AppKit
 
     private func choose(_ item: DisplayCapture?) {
         guard selected !== item else { return }
+        cancelTrial()
         selected = item
         calibrationTarget = nil
         if item != nil {
@@ -330,7 +413,7 @@ import AppKit
             } else {
                 removed = replacement == nil
             }
-            item.release(displayRemoved: removed)
+            item.release(displayInterrupted: removed)
             if item.key == nil, let replacement, old.matchesTemporaryDisplay(replacement) {
                 temporary[old.id] = item.profile
             }
@@ -352,6 +435,8 @@ import AppKit
                 store.register(screen, key: $0, migrateLegacy: !conflicts.contains(ProfileStore.unclaimed))
             } ?? prior ?? .initial(for: screen)
             let item = DisplayCapture(target: screen, key: key, profile: profile, store: store,
+                                      retryWait: retryWait,
+                                      resume: { [weak self] in self?.start($0, interactive: false) },
                                       recheckDisplays: { [weak self] in self?.checkDisplay() },
                                       statusChanged: { [weak self] in self?.notify() })
             next[screen.id] = item
@@ -386,16 +471,19 @@ import AppKit
     func restore() {
         checkDisplay()
         suspended = false
-        for item in captures.values where item.profile.enabled && !item.engaged {
+        for item in captures.values where item.canRestore {
             start(item, interactive: false)
         }
         notify()
     }
 
-    func suspend() {
+    func suspend(forSleep: Bool = false) {
+        cancelTrial()
         suspended = true
-        checkDisplay()
-        for item in captures.values { item.release() }
+        // A terminal frame can precede the sleep notification while the
+        // monitor is still online. Reconcile its changing mode on wake.
+        if !forSleep { checkDisplay() }
+        for item in captures.values { item.release(displayInterrupted: forSleep) }
         notify()
     }
 
@@ -415,12 +503,19 @@ import AppKit
         start(item, interactive: true)
     }
 
+    func retry() {
+        guard let selected, canRetry else { return }
+        checkDisplay()
+        guard selected === self.selected, canRetry else { return }
+        start(selected, interactive: true)
+    }
+
     private func start(_ item: DisplayCapture, interactive: Bool) {
-        guard !suspended, !item.engaged else { return }
+        guard captures[item.target.id] === item, !suspended, !item.engaged else { return }
         let allowed = permission(interactive)
         guard captures[item.target.id] === item, !suspended, !item.engaged else { return }
         guard allowed else { item.permissionDenied(); return }
-        item.start(makeJob(item.target, renderer, item.options))
+        item.start(makeJob(item.target, renderer, item.options), interactive: interactive)
     }
 
     func cancelResume() {

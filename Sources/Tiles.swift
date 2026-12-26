@@ -89,7 +89,7 @@ final class TileRenderer {
     private let coverage: MTLBuffer
     private var masks: [UInt64]
     private var lastMS: UInt64?
-    private var lastSettings: SIMD4<Float>?
+    private var lastSettings: Options?
     private var refresh = true
     private var params = Options(offset: 0)
 
@@ -123,9 +123,9 @@ final class TileRenderer {
         guard source.width == width, source.height == height, let command = gpu.queue.makeCommandBuffer()
         else { throw Failure("The captured image no longer fits the tile grid.") }
 
-        let settings = SIMD4(options.offset, options.horizontal, options.pixels, options.split)
-        refresh = settings != lastSettings
-        lastSettings = settings
+        // Compare the incoming settings before adding per-frame motion state.
+        refresh = options != lastSettings
+        lastSettings = options
         params = options
         params.tileSize = UInt32(MotionMask.tileSize)
         params.holdMS = MotionMask.holdMS

@@ -13,6 +13,10 @@ draw() {
     local mode=--render
     if [[ -f "$root/Sources/Tiles.swift" ]]; then
         inputs+=(-D TILED "$root/Sources/Tiles.swift")
+        if [[ "$2" == candidate ]] && grep -q 'var adaptive:' "$root/Sources/Renderer.swift"; then
+            inputs+=(-D ADAPTIVE)
+            checkAdaptive=true
+        fi
         if [[ "$2" == candidate ]] && grep -q 'dirtyRects:' "$root/Sources/Tiles.swift"; then
             inputs+=(-D DAMAGE_HINTS)
             checkDamage=true
@@ -40,6 +44,7 @@ PLIST
     "$app/Contents/MacOS/CheckPixels" "$mode" --sparse > "$output-sparse.bgra"
 }
 checkDamage=false
+checkAdaptive=false
 draw "$reference" reference
 draw "$candidate" candidate
 compare() {
@@ -55,6 +60,9 @@ compare() {
 }
 compare "" 71158920 "396 generated frames and six text previews"
 compare "-sparse" "$((529 * 523 * 4 * 20))" "20 sparse frames with seams, motion and setting changes"
+if [[ "$checkAdaptive" == true ]]; then
+    "$tmp/candidate.app/Contents/MacOS/CheckPixels" --adaptive
+fi
 if [[ "$checkDamage" == true ]]; then
     "$tmp/candidate.app/Contents/MacOS/CheckPixels" --compute --sparse --damage > "$tmp/damage.bgra"
     cmp "$tmp/candidate-sparse.bgra" "$tmp/damage.bgra"

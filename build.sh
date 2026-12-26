@@ -21,6 +21,12 @@ codesign --verify --strict "$app"
 parent=$(dirname "$out")
 mkdir -p "$parent"
 parent=$(cd "$parent" && pwd -P)
+if [[ "$(stat -f %d "$app")" == "$(stat -f %d "$parent")" ]]; then
+    # Install the verified bundle directly. A synced staging folder can
+    # acquire Finder metadata before codesign has a chance to verify it.
+    swift Tools/Install.swift "$app" "$parent/OLEDTrim.app"
+    exit 0
+fi
 stage=$(mktemp -d "$parent/.OLEDTrim.XXXXXXXX")
 ditto "$app" "$stage/OLEDTrim.app"
 # iCloud can add FinderInfo to the new package directory during the copy.

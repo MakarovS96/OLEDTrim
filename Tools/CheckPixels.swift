@@ -12,7 +12,7 @@ private final class TileReadback {
         renderer = try TileRenderer(gpu, width: width, height: height)
     }
 
-    func testSample(_ source: MTLTexture, _ options: Options, nowMS: UInt64) throws -> [UInt8] {
+    func testSample(_ source: MTLTexture, _ options: Options, nowMS: UInt64, repeated: Bool = false) throws -> [UInt8] {
         func finish(_ command: MTLCommandBuffer) throws {
             command.commit()
             command.waitUntilCompleted()
@@ -26,9 +26,9 @@ private final class TileReadback {
             CGRect(x: 250, y: 250, width: 13, height: 13),
             CGRect(x: source.width - 1, y: source.height - 1, width: 1, height: 1)
         ] : nil
-        try finish(renderer.scan(source, options, repeated: false, dirtyRects: dirty, nowMS: nowMS))
+        try finish(renderer.scan(source, options, repeated: repeated, dirtyRects: dirty, nowMS: nowMS))
         #else
-        try finish(renderer.scan(source, options, repeated: false, nowMS: nowMS))
+        try finish(renderer.scan(source, options, repeated: repeated, nowMS: nowMS))
         #endif
         let update = try renderer.render(source)
         if let command = update.command { try finish(command) }
@@ -181,9 +181,97 @@ private final class TileReadback {
         }
     }
 
+    #if ADAPTIVE
+    // A single neutral point next to a tile seam exercises both directions
+    // of interpolation. BGRA order is intentional in all byte assertions.
+    static func adaptive(_ gpu: Renderer) throws {
+        let w = 257, h = 67, row = w * 4
+        let center = 32 * row + 255 * 4
+        func dot(_ level: UInt8) -> [UInt8] {
+            var pixels = [UInt8](repeating: 0, count: row * h)
+            for i in stride(from: 3, to: pixels.count, by: 4) { pixels[i] = 255 }
+            for c in 0..<3 { pixels[center+c] = level }
+            return pixels
+        }
+        let input = dot(150)
+        let classic = Options(offset: 0.14)
+        let adaptive = Options(offset: 0.14, adaptive: 1)
+        let original = try gpu.sample(input, w, h, classic)
+        let weighted = try gpu.sample(input, w, h, adaptive)
+        let reversed = try gpu.sample(input, w, h, Options(offset: -0.14, adaptive: 1))
+        guard weighted[center+1] > original[center+1], weighted[center] < original[center],
+              weighted[center-row+1] == reversed[center+row+1], weighted[center-row+1] > 0,
+              weighted[center+row] == reversed[center-row], weighted[center+row] > 0
+        else { throw Failure("Adaptive weighting or reverse direction is incorrect.") }
+        let white = dot(255)
+        guard try gpu.sample(white, w, h, classic) == gpu.sample(white, w, h, adaptive)
+        else { throw Failure("Adaptive weighting changed a full-contrast edge.") }
+
+        var rgb = Options(offset: 0, adaptive: 1)
+        rgb.red = SIMD2(-0.25, 0)
+        rgb.green = SIMD2(0, 0.25)
+        rgb.blue = SIMD2(-0.25, 0.25)
+        let preview = try gpu.sample(input, w, h, rgb)
+        // Half a pixel on one axis carries half the linear intensity. The
+        // diagonal blue sample distributes one quarter to each neighbor.
+        let right = center + 4, above = center - row, diagonal = above + 4
+        guard preview[right+2] == preview[above+1], preview[right+2] > preview[diagonal],
+              preview[diagonal] > 0, preview[right] == preview[diagonal], preview[above] == preview[diagonal],
+              preview[right+1] == 0, preview[above+2] == 0, preview[diagonal+2] == 0, preview[diagonal+1] == 0
+        else { throw Failure("Independent channel offsets did not sample the expected neighbors.") }
+        var color = input
+        color[center] = 0
+        guard try gpu.sample(color, w, h, rgb) == color
+        else { throw Failure("Channel offsets modified a saturated pixel or its neighbors.") }
+        let clamped = Options(offset: 0.35, blue: SIMD2(0, -0.35))
+        guard try gpu.sample(input, w, h, clamped)[center+row] == 150
+        else { throw Failure("Channel offset exceeded one backing pixel.") }
+
+        // Keep the frame and its occupied blocks unchanged. Every setting
+        // edit must refresh or remove existing patches without a new capture.
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: Renderer.format, width: w, height: h, mipmapped: false)
+        desc.storageMode = .shared
+        desc.usage = .shaderRead
+        guard let src = gpu.device.makeTexture(descriptor: desc) else { throw Failure("No source texture.") }
+        input.withUnsafeBytes {
+            src.replace(region: MTLRegionMake2D(0,0,w,h), mipmapLevel: 0, withBytes: $0.baseAddress!, bytesPerRow: row)
+        }
+        let tiles = try TileReadback(gpu, width: w, height: h)
+        var settings = classic
+        settings.overlay = 1
+        guard try tiles.testSample(src, settings, nowMS: 0).allSatisfy({ $0 == 0 })
+        else { throw Failure("Motion hold did not hide the initial frame.") }
+        func verify(_ stage: String) throws {
+            let actual = try tiles.testSample(src, settings, nowMS: 250, repeated: true)
+            guard try actual == gpu.sample(input, w, h, settings)
+            else { throw Failure("Stale tiles after changing " + stage) }
+        }
+        try verify("classic")
+        settings.adaptive = 1
+        try verify("adaptive")
+        settings.red = rgb.red
+        try verify("red")
+        settings.green = rgb.green
+        try verify("green")
+        settings.blue = rgb.blue
+        try verify("blue")
+        settings.offset = 0
+        try verify("trims only")
+        settings = Options(offset: 0, overlay: 1)
+        try verify("reset")
+        print("PASS: adaptive weighting, RGB trims, saturation, motion hold and repeated-frame tile refresh")
+    }
+    #endif
+
     static func main() {
         do {
             let gpu = try Renderer()
+            #if ADAPTIVE
+            if CommandLine.arguments.contains("--adaptive") {
+                try adaptive(gpu)
+                return
+            }
+            #endif
             if CommandLine.arguments.contains("--sparse") {
                 try sparse(gpu)
                 return

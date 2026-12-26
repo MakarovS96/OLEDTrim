@@ -8,7 +8,8 @@ struct Failure: LocalizedError {
     init(_ message: String) { errorDescription = message }
 }
 
-struct Options {
+// Keep this layout in sync with Options in Trim.metal.
+struct Options: Equatable {
     var offset: Float
     var pixels: Float = 2
     var overlay: Float = 0
@@ -18,6 +19,11 @@ struct Options {
     var elapsedMS: UInt32 = 0
     var horizontal: Float = 0
     var repeated: UInt32 = 0
+    var adaptive: UInt32 = 0
+    // Additional sample offsets in points. Positive axes sample right and down.
+    var red = SIMD2<Float>.zero
+    var green = SIMD2<Float>.zero
+    var blue = SIMD2<Float>.zero
 }
 
 // Each live feed owns a small GPU countdown per tile. No CPU readback.

@@ -16,6 +16,8 @@ struct Options {
     uint elapsedMS;
     float horizontal;
     uint repeated;
+    uint adaptive;
+    float2 red, green, blue;
 };
 
 // One 16x16 group covers a 32x32 tile. Compare all four samples per
@@ -82,11 +84,41 @@ inline float saturation(float3 rgb) {
     return (peak - min3(rgb.r, rgb.g, rgb.b)) / max(peak, .02f);
 }
 
+// Green supplies about 69% of linear Display P3 luminance. Move it less
+// while preserving the nominal channel separation. Fade back to symmetric
+// sampling at strong edges to limit peak channel differences.
+inline float3 adaptiveScale(float3 mid, float3 neighbor) {
+    float3 delta = abs(neighbor - mid);
+    float edge = max3(delta.r, delta.g, delta.b);
+    constexpr float greenWeight = 247089.f / 357200.f;
+    float bias = (2.f * greenWeight - 1.f) * (1.f - smoothstep(.50f, .92f, edge));
+    return float3(1.f + bias, 1.f - bias, 1.f + bias);
+}
+
+// Independent RGB offsets can cross the center. Inspect each original
+// sample for saturation before bilinear interpolation, including diagonals.
+inline float sampleChannel(texture2d<float> source, float2 p, float3 mid, uint channel,
+                           float2 shift, thread float &chroma) {
+    constexpr sampler s(coord::pixel, address::clamp_to_edge, filter::nearest);
+    float2 direction = sign(shift);
+    float2 weight = saturate(abs(shift));
+    float3 diagonal = source.sample(s, p + direction).rgb;
+    chroma = max(chroma, saturation(diagonal));
+    if (shift.x == 0 || shift.y == 0)
+        return mix(mid[channel], diagonal[channel], max(weight.x, weight.y));
+    float3 x = source.sample(s, p + float2(direction.x, 0)).rgb;
+    float3 y = source.sample(s, p + float2(0, direction.y)).rgb;
+    chroma = max3(chroma, saturation(x), saturation(y));
+    return mix(mix(mid[channel], x[channel], weight.x),
+               mix(y[channel], diagonal[channel], weight.x), weight.y);
+}
+
 inline float4 correct(float2 p, texture2d<float> source, constant Options &o,
                       device const uchar *excluded) {
     // Both textures are sRGB-transfer Display P3. Interpolate in linear light.
     constexpr sampler s(coord::pixel, address::clamp_to_edge, filter::nearest);
-    bool skip = (o.offset == 0 && o.horizontal == 0) || (o.split > 0 && p.x < source.get_width() * .5f);
+    bool trims = any(o.red != 0.f) || any(o.green != 0.f) || any(o.blue != 0.f);
+    bool skip = (!trims && o.offset == 0 && o.horizontal == 0) || (o.split > 0 && p.x < source.get_width() * .5f);
     if (o.tileSize) {
         uint2 tile = uint2(p.xy) / o.tileSize;
         uint stride = (source.get_width() + o.tileSize - 1) / o.tileSize;
@@ -96,28 +128,32 @@ inline float4 correct(float2 p, texture2d<float> source, constant Options &o,
     float3 mid = source.sample(s, p.xy).rgb;
     float4 pass = o.overlay > 0 ? float4(0) : float4(mid, 1);
 
-    // Inspect the original neighbors before interpolation. Mixing a saturated
-    // stroke with a black background first can make it look almost neutral.
     float2 shift = float2(o.horizontal, o.offset);
     float2 d = sign(shift);
-    float2 amount = saturate(abs(shift) * o.pixels);
-    float3 a = source.sample(s, p.xy - d).rgb;
-    float3 b = source.sample(s, p.xy + d).rgb;
-    float c = max3(saturation(a), saturation(mid), saturation(b));
+    float c = saturation(mid);
     float3 adjusted;
-    if (o.horizontal == 0 || o.offset == 0) {
-        adjusted = mix(mid, float3(a.r, b.g, a.b), max(amount.x, amount.y));
+    if (!trims && (o.horizontal == 0 || o.offset == 0)) {
+        // Both modes use the same three reads for the common single-axis case.
+        float3 a = source.sample(s, p - d).rgb;
+        float3 b = source.sample(s, p + d).rgb;
+        c = max3(c, saturation(a), saturation(b));
+        float amount = max(abs(shift.x), abs(shift.y)) * o.pixels;
+        float3 neighbor(a.r, b.g, a.b);
+        float3 scale = o.adaptive ? adaptiveScale(mid, neighbor) : float3(1);
+        adjusted = mix(mid, neighbor, saturate(amount * scale));
     } else {
-        // Bilinear interpolation for combined axes. Protect every sampled
-        // neighbor, including the diagonal, before mixing any channels.
-        float3 ax = source.sample(s, p.xy - float2(d.x, 0)).rgb;
-        float3 bx = source.sample(s, p.xy + float2(d.x, 0)).rgb;
-        float3 ay = source.sample(s, p.xy - float2(0, d.y)).rgb;
-        float3 by = source.sample(s, p.xy + float2(0, d.y)).rgb;
-        c = max3(c, max(saturation(ax), saturation(bx)), max(saturation(ay), saturation(by)));
-        float3 x = mix(mid, float3(ax.r, bx.g, ax.b), amount.x);
-        float3 xy = mix(float3(ay.r, by.g, ay.b), float3(a.r, b.g, a.b), amount.x);
-        adjusted = mix(x, xy, amount.y);
+        float3 x = shift.x * float3(-1, 1, -1);
+        float3 y = shift.y * float3(-1, 1, -1);
+        if (o.adaptive) {
+            float2 dx(d.x, 0), dy(0, d.y);
+            float3 ax = source.sample(s, p - dx).rgb, bx = source.sample(s, p + dx).rgb;
+            float3 ay = source.sample(s, p - dy).rgb, by = source.sample(s, p + dy).rgb;
+            x *= adaptiveScale(mid, float3(ax.r, bx.g, ax.b));
+            y *= adaptiveScale(mid, float3(ay.r, by.g, ay.b));
+        }
+        adjusted.r = sampleChannel(source, p, mid, 0, (float2(x.r, y.r) + o.red) * o.pixels, c);
+        adjusted.g = sampleChannel(source, p, mid, 1, (float2(x.g, y.g) + o.green) * o.pixels, c);
+        adjusted.b = sampleChannel(source, p, mid, 2, (float2(x.b, y.b) + o.blue) * o.pixels, c);
     }
     float mask = 1.f - smoothstep(.025f, .15f, c);
     float3 delta = abs(mid - adjusted);
