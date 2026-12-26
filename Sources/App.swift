@@ -2,10 +2,10 @@ import AppKit
 import SwiftUI
 
 @MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
-    private(set) var window: NSWindow!
-    private(set) var status: NSStatusItem!
-    let popover = NSPopover()
-    let shortcuts = NSMenu()
+    private var window: NSWindow!
+    private var status: NSStatusItem!
+    private let popover = NSPopover()
+    private let shortcuts = NSMenu()
     private var resumeTask: Task<Void, Never>?
     private var quitting = false
     private var session: Session!
@@ -125,11 +125,8 @@ import SwiftUI
         login.refresh()
     }
 
-    @objc func statusClicked(_ sender: NSStatusBarButton) {
-        handleStatusClick(sender, secondary: NSApp.currentEvent?.type == .rightMouseUp)
-    }
-
-    func handleStatusClick(_ sender: NSStatusBarButton, secondary: Bool) {
+    @objc private func statusClicked(_ sender: NSStatusBarButton) {
+        let secondary = NSApp.currentEvent?.type == .rightMouseUp
         login.refresh()
         if secondary {
             popover.close()
@@ -172,7 +169,7 @@ import SwiftUI
         window.setFrameOrigin(NSPoint(x: x, y: y))
     }
 
-    func syncStatus() {
+    private func syncStatus() {
         // Capture excludes our own windows. Keep settings above Glass only
         // while starting or running so it cannot paint over the preview.
         let level: NSWindow.Level = session.activeCount > 0 ? .floating : .normal
@@ -262,13 +259,11 @@ import SwiftUI
 
 @main @MainActor struct OLEDTrim {
     static func main() {
-        let arguments = CommandLine.arguments
-        #if LIVE_COMPARISON
-        guard arguments.count > 1 else { return }
-        LiveProbe.run(arguments)
-        #else
-        if arguments.contains("--self-test") { return runCheck(runTests) }
-        if arguments.contains("--panel-test") { return runCheck(testPanel) }
+        // Old test commands must never launch the UI or resume screen capture.
+        if let flag = CommandLine.arguments.first(where: { $0 == "--self-test" || $0 == "--panel-test" }) {
+            fputs("Run bash Tools/check-renderer.sh \(flag) from the source directory.\n", stderr)
+            exit(2)
+        }
 
         let instance: SingleInstance
         do {
@@ -284,16 +279,5 @@ import SwiftUI
         app.setActivationPolicy(.accessory)
         app.delegate = delegate
         withExtendedLifetime((instance, delegate)) { app.run() }
-        #endif
-    }
-
-    private static func runCheck(_ check: () throws -> Void) {
-        _ = NSApplication.shared
-        do {
-            try check()
-        } catch {
-            print("FAIL:", error.localizedDescription)
-            exit(1)
-        }
     }
 }

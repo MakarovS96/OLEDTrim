@@ -1,4 +1,3 @@
-#if LIVE_COMPARISON
 import AppKit
 import Darwin
 import ScreenCaptureKit
@@ -30,13 +29,14 @@ final class ProbeTiming {
 
 // Both implementations run in the same signed test bundle, one at a time.
 // No Session or preferences. The external harness samples the reported PID.
-@MainActor final class LiveProbe: NSObject, NSApplicationDelegate {
+@main @MainActor final class LiveProbe: NSObject, NSApplicationDelegate {
     private var job: (any CaptureJob)?
     private var started = false
     private var controls: NSPanel?
 
-    static func run(_ arguments: [String]) {
-        let flags = arguments.dropFirst()
+    static func main() {
+        let flags = CommandLine.arguments.dropFirst()
+        guard !flags.isEmpty else { return }
         let mode = flags.first ?? ""
         let seconds = flags.contains("--short") ? 18 : 65
         let appURL = Bundle.main.bundleURL.resolvingSymlinksInPath()
@@ -186,4 +186,3 @@ final class ProbeTiming {
         exit(0)
     }
 }
-#endif

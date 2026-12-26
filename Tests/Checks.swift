@@ -4,9 +4,32 @@ import IOSurface
 import Metal
 import ScreenCaptureKit
 
+@main @MainActor
+struct RendererChecks {
+    static func main() {
+        _ = NSApplication.shared
+        do {
+            switch Array(CommandLine.arguments.dropFirst()) {
+            case [], ["--self-test"]:
+                try runTests()
+                print("PASS: renderer, calibration and display checks on synthetic frames")
+            case ["--panel-test"]:
+                try testPanel()
+                print("PASS: panel presentation, pending frames and overlay cleanup")
+            default:
+                fputs("Usage: bash Tools/check-renderer.sh [--self-test | --panel-test]\n", stderr)
+                exit(2)
+            }
+        } catch {
+            fputs("FAIL: \(error.localizedDescription)\n", stderr)
+            exit(1)
+        }
+    }
+}
+
 // Submit real Metal passes, but only over generated pixels. Odd dimensions
 // exercise partial threadgroups at the right and bottom of the display.
-func checkMotion(_ gpu: Renderer, horizontal: Bool = false) throws {
+private func checkMotion(_ gpu: Renderer, horizontal: Bool = false) throws {
     let w = 193, h = 65
     let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: Renderer.format,
         width: w, height: h, mipmapped: false)
@@ -67,7 +90,6 @@ func checkMotion(_ gpu: Renderer, horizontal: Bool = false) throws {
                   output[pixel(128,y)..<pixel(w,y)].allSatisfy { $0 == 0 }
               }) else { throw Failure("Stale video pixels or lost static text") }
     }
-    print("PASS: motion, adjacent guard, static text, 250 ms settle, split", horizontal ? "X 1x" : "Y 2x")
 }
 
 // The middle of each side of a white box isolates one axis even in a diagonal pass.
@@ -126,17 +148,42 @@ private func checkAxes(_ gpu: Renderer) throws {
             }
         }
     }
-    print("PASS: X and Y signs, diagonal shifts, physical pixel scale, split and RGB mask at 1x and 2x")
 }
 
-@MainActor func runTests() throws {
-    func expect(_ result: Bool, _ reason: String) throws {
-        if !result { throw Failure(reason) }
-    }
+private func expect(_ result: Bool, _ reason: String) throws {
+    if !result { throw Failure(reason) }
+}
+
+@MainActor private func runTests() throws {
+    try checkDisplayRules()
+    try checkCalibration()
+    try checkOverlayVisibility()
+
+    let gpu = try Renderer()
+    try checkAxes(gpu)
+    try checkMotion(gpu)
+    try checkMotion(gpu, horizontal: true)
+    try checkColorEdges(gpu)
+    try checkTiles(gpu)
+    try checkPreviews(gpu)
+    try checkCaptureTexture(gpu)
+}
+
+@MainActor private func checkDisplayRules() throws {
     try expect(Live.captureInterval(for: 60) == CMTime(value: 1, timescale: 60), "60 Hz capture interval")
     try expect(Live.captureInterval(for: 120) == .zero, "Native capture at 120 Hz")
     try expect(Live.captureInterval(for: 144) == CMTime(value: 1, timescale: 120), "120 fps cap above 120 Hz")
 
+    try expect(Target.eligible(builtin: false, mirrored: false, active: true, rotation: 0), "external display")
+    try expect(!Target.eligible(builtin: true, mirrored: false, active: true, rotation: 0), "built-in guard")
+    try expect(!Target.eligible(builtin: false, mirrored: true, active: true, rotation: 0), "mirror guard")
+    try expect(!Target.eligible(builtin: false, mirrored: false, active: false, rotation: 0), "inactive guard")
+    for rotation: Double in [90, 180, 270] {
+        try expect(!Target.eligible(builtin: false, mirrored: false, active: true, rotation: rotation), "rotation guard")
+    }
+}
+
+private func checkCalibration() throws {
     // Select by value, independently of the random letter assignment.
     var plan = CalibrationPlan()
     func choose(_ shift: CalibrationPlan.Shift) throws {
@@ -179,11 +226,9 @@ private func checkAxes(_ gpu: Renderer) throws {
     plan.next(keepAxis: true)
     plan.next(keepAxis: true)
     try expect(plan.selection == .init(), "No difference changed a new display")
-    print("PASS: blind A/B/C, fine steps, reshuffled confirmation, no difference, bounds and back")
-    let gpu = try Renderer()
-    try checkAxes(gpu)
-    try checkMotion(gpu)
-    try checkMotion(gpu, horizontal: true)
+}
+
+private func checkColorEdges(_ gpu: Renderer) throws {
     let w = 32, h = 16
     var stripe = [UInt8]()
     for y in 0..<h {
@@ -222,8 +267,9 @@ private func checkAxes(_ gpu: Renderer) throws {
             }
         }
     }
-    print("PASS: saturated RGB edges and neutral controls, both directions at 2x")
+}
 
+private func checkOverlayVisibility() throws {
     var visibility = OverlayVisibility()
     let beforeHide = visibility.generation
     try expect(visibility.permits(beforeHide) && visibility.change(to: true) == nil, "Duplicate exposure")
@@ -231,9 +277,9 @@ private func checkAxes(_ gpu: Renderer) throws {
     try expect(!visibility.permits(beforeHide) && !visibility.permits(hidden), "Drawing while occluded")
     guard let restored = visibility.change(to: true) else { throw Failure("Missed exposure") }
     try expect(visibility.permits(restored) && !visibility.permits(beforeHide), "Stale callback after exposure")
-    print("PASS: overlay occlusion invalidates old callbacks")
+}
 
-    try checkTiles(gpu)
+@MainActor private func checkPreviews(_ gpu: Renderer) throws {
     for scale in [1, 2] {
         let image = TestStrip(scale: CGFloat(scale))
         try expect(image.pixelWidth == Int(TestStrip.size.width) * scale &&
@@ -243,35 +289,29 @@ private func checkAxes(_ gpu: Renderer) throws {
         let count = zip(test, image.original).filter { abs(Int($0.0)-Int($0.1)) > 3 }.count
         try expect(count > 250 * scale * scale && count < test.count/2, "calibration text: too little or too much change")
     }
+}
+
+// Verify Core Video texture mapping. Timing belongs in Tools/benchmark.sh.
+private func checkCaptureTexture(_ gpu: Renderer) throws {
+    let width = 4096, height = 2560
+    let attributes: [String: Any] = [
+        kCVPixelBufferMetalCompatibilityKey as String: true,
+        kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any]
+    ]
     var buffer: CVPixelBuffer?
-    let attributes: [String: Any] = [kCVPixelBufferMetalCompatibilityKey as String: true,
-                                     kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any]]
-    try expect(CVPixelBufferCreate(nil,4096,2560,kCVPixelFormatType_32BGRA,attributes as CFDictionary,&buffer) == kCVReturnSuccess, "CVPixelBuffer")
+    guard CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_32BGRA,
+                              attributes as CFDictionary, &buffer) == kCVReturnSuccess, let buffer
+    else { throw Failure("Could not allocate the test pixel buffer") }
     let textures = try CaptureTextures(gpu.device)
-    let (holder,src) = try textures.wrap(buffer!)
-    let spec = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: Renderer.format,width:4096,height:2560,mipmapped:false)
+    let (holder, source) = try textures.wrap(buffer)
+    let spec = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: Renderer.format,
+                                                        width: width, height: height, mipmapped: false)
     spec.usage = .shaderWrite
     spec.storageMode = .private
-    guard let dst = gpu.device.makeTexture(descriptor: spec) else { throw Failure("Metal output unavailable") }
-    var timings = [Double]()
-    for _ in 0..<12 {
-        let cmd = try gpu.draw(src, to: dst, Options(offset:0.14,overlay:1))
-        cmd.commit()
-        cmd.waitUntilCompleted()
-        if let error = cmd.error { throw error }
-        timings.append((cmd.gpuEndTime-cmd.gpuStartTime)*1000)
+    guard let output = gpu.device.makeTexture(descriptor: spec) else { throw Failure("Metal output unavailable") }
+    try withExtendedLifetime((textures, holder, buffer)) {
+        try commitAndWait(gpu.draw(source, to: output, Options(offset: 0.14, overlay: 1)))
     }
-    withExtendedLifetime((textures, holder, buffer)) {}
-    print("Metal 4096x2560, synthetic buffer, median GPU ms:",timings.sorted()[6])
-    try expect(Target.eligible(builtin: false, mirrored: false, active: true, rotation: 0), "external display")
-    try expect(!Target.eligible(builtin: true, mirrored: false, active: true, rotation: 0), "built-in guard")
-    try expect(!Target.eligible(builtin: false, mirrored: true, active: true, rotation: 0), "mirror guard")
-    try expect(!Target.eligible(builtin: false, mirrored: false, active: false, rotation: 0), "inactive guard")
-    for rotation: Double in [90, 180, 270] {
-        try expect(!Target.eligible(builtin: false, mirrored: false, active: true, rotation: rotation), "rotation guard")
-    }
-    print("PASS: external display guard. Available displays:", Target.available().count)
-    print("PASS. Synthetic frames only. No capture.")
 }
 
 private enum Backdrop { case plain, color, gradient }
@@ -364,11 +404,9 @@ private func checkTiles(_ gpu: Renderer) throws {
     options.split = 0
     options.offset = 0.14
     _ = try step(lines, at: hold + 1, repeated: true)
-    print("PASS: split changes retain the right half unless the correction also changes")
     let removed = try step(syntheticFrame(target), at: hold + 2)
     guard Set(removed.map(\.index)) == Set(added.map(\.index)), removed.allSatisfy({ $0.surface == nil })
     else { throw Failure("Tile removals did not match the previous output") }
-    print("PASS: four sparse correction tiles (\(bytes) bytes), stable reuse and removal")
 
     let area = [CGRect(x: 224, y: 224, width: 64, height: 64)]
     let textHold = UInt64(MotionMask.textHoldMS)
@@ -404,7 +442,6 @@ private func checkTiles(_ gpu: Renderer) throws {
           scanned([dot, .null], at: 1662) == blockCount,
           scanned([CGRect(x: -1, y: 0, width: 1, height: 1)], at: 1663) == blockCount
     else { throw Failure("Bad partial, overlapping, clipped or fallback damage map") }
-    print("PASS: targeted blocks, safe full scans and adaptive 100/250 ms holds")
 }
 
 @MainActor private func events(_ seconds: Double) {
@@ -470,7 +507,6 @@ private func checkTiles(_ gpu: Renderer) throws {
     try waitForPanel("Last slider edit did not restore the idle overlay") {
         !(layer.sublayers ?? []).isEmpty && feed.work.sync { !feed.isDrawing }
     }
-    print("PASS: rapid edits apply the final correction on a static screen")
 
     // Replacing the idle input must free its capture token immediately. A
     // running scan can still need its source for a second pass on the work queue.
@@ -500,15 +536,14 @@ private func checkTiles(_ gpu: Renderer) throws {
     feed.end()
     feed.work.sync {}
     guard waiting == nil else { throw Failure("Idle redraw input retained after shutdown") }
-    print("PASS: sparse tiles settled and cleared, pending input replaced, capture inputs released on time")
 }
 
 // Test a transparent, click-through panel with synthetic pixels only.
-@MainActor func testPanel() throws {
+@MainActor private func testPanel() throws {
     NSApp.setActivationPolicy(.accessory)
     NSApp.finishLaunching()
     let available = Target.available()
-    guard available.count == 1, let t = available.first, let screen = Target.screen(for: t.id)
+    guard available.count == 1, let t = available.first, Target.screen(for: t.id) != nil
     else { throw Failure("Panel test requires exactly one eligible external display") }
     let gpu = try Renderer()
     let layer = gpu.makeOverlayLayer()
@@ -555,7 +590,6 @@ private func checkTiles(_ gpu: Renderer) throws {
     }
     events(0.15)
     guard presented.wait(timeout: .now()) == .success else { throw Failure("No visible presentation") }
-    print("PASS: presented transparent Metal layer only on",screen.localizedName,layer.drawableSize)
     let blank = try syntheticFrame(t)
     let options = Options(offset: 0.14, pixels: Float(t.scale), overlay: 1)
     let interrupted = Feed(gpu, layer, t, options) { _ in }
@@ -619,7 +653,6 @@ private func checkTiles(_ gpu: Renderer) throws {
         feed.work.sync { !feed.isDrawing }
     }
     guard (freshLayer.sublayers ?? []).isEmpty else { throw Failure("Blank input created tiles") }
-    print("PASS: retired feed, Stop Sharing, and a clean blank frame after exposure")
     try checkPending(feed, freshLayer, t, blank)
     guard failed.wait(timeout: .now()) != .success else { throw Failure("Tile feed reported an error") }
     events(0.05)
@@ -648,5 +681,4 @@ private func checkTiles(_ gpu: Renderer) throws {
         for command in commands { try commitAndWait(command) }
         events(0.025)
     }
-    print("PASS: 20 shutdowns, one late Metal completion with and without pending frames, no live Feed retained")
 }

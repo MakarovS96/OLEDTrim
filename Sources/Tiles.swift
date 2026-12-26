@@ -83,6 +83,7 @@ final class TileRenderer {
     private static let blocksPerSide = 8
     private let gpu: Renderer
     private let width, height, columns, rows: Int
+    private let tilesPerRow: Int
     private let motion: MotionMask
     let damage: DamageMap
     private let history: MTLBuffer
@@ -109,7 +110,9 @@ final class TileRenderer {
         self.history = history
         self.coverage = coverage
         let n = Self.blocksPerSide
-        masks = Array(repeating: 0, count: ((columns+n-1)/n) * ((rows+n-1)/n))
+        tilesPerRow = (columns + n - 1) / n
+        let tileRows = (rows + n - 1) / n
+        masks = Array(repeating: 0, count: tilesPerRow * tileRows)
     }
 
     private func encoder(_ command: MTLCommandBuffer, _ pipeline: MTLComputePipelineState) throws -> MTLComputeCommandEncoder {
@@ -118,28 +121,30 @@ final class TileRenderer {
         return encoder
     }
 
+    // Split mode only changes pixels left of the midpoint. A tile that
+    // crosses the midpoint still needs a redraw, including at odd widths.
+    private func invalidatedWidth(for options: Options) -> Int {
+        guard var previous = lastSettings else { return width }
+        if previous == options { return 0 }
+        previous.split = options.split
+        return previous == options ? width / 2 : width
+    }
+
     func scan(_ source: MTLTexture, _ options: Options, repeated: Bool, dirtyRects: [CGRect]? = nil,
               nowMS: UInt64 = DispatchTime.now().uptimeNanoseconds / 1_000_000) throws -> MTLCommandBuffer {
         guard source.width == width, source.height == height, let command = gpu.queue.makeCommandBuffer()
         else { throw Failure("The captured image no longer fits the tile grid.") }
 
-        // Compare the incoming settings before adding per-frame motion state.
-        // A split-only change affects pixel centers strictly left of the midpoint.
-        // Recompute any block or tile crossing it, including on odd-width displays.
-        var previous = lastSettings
-        previous?.split = options.split
-        if lastSettings == options {
-            refreshWidth = 0
-        } else {
-            refreshWidth = previous == options ? width / 2 : width
-        }
+        refreshWidth = invalidatedWidth(for: options)
         lastSettings = options
         params = options
         params.tileSize = UInt32(MotionMask.tileSize)
         params.holdMS = MotionMask.holdMS
         params.repeated = repeated && lastMS != nil ? 1 : 0
         params.elapsedMS = .max
-        if let lastMS, nowMS >= lastMS { params.elapsedMS = UInt32(min(nowMS - lastMS, UInt64(params.holdMS))) }
+        if let lastMS, nowMS >= lastMS {
+            params.elapsedMS = UInt32(min(nowMS - lastMS, UInt64(params.holdMS)))
+        }
         lastMS = nowMS
         if params.repeated == 0 { damage.update(dirtyRects, nowMS: nowMS) }
 
@@ -163,7 +168,7 @@ final class TileRenderer {
         ink.setBytes(&params, length: MemoryLayout<Options>.stride, index: 0)
         ink.setBuffer(motion.excluded, offset: 0, index: 1)
         ink.setBuffer(coverage, offset: 0, index: 2)
-        ink.setBytes(&invalidate, length: 4, index: 3)
+        ink.setBytes(&invalidate, length: MemoryLayout<UInt32>.stride, index: 3)
         ink.dispatchThreadgroups(motion.groups, threadsPerThreadgroup: group)
         ink.endEncoding()
         return command
@@ -173,12 +178,13 @@ final class TileRenderer {
     // block. Unchanged blocks keep their original IOSurfaces in Core Animation.
     private func layout() -> [UInt64] {
         let n = Self.blocksPerSide
-        let across = (columns + n - 1) / n
         let flags = coverage.contents().assumingMemoryBound(to: UInt8.self)
         var result = [UInt64](repeating: 0, count: masks.count)
         for y in 0..<rows {
             for x in 0..<columns where flags[y * columns + x] == 2 {
-                result[y / n * across + x / n] |= 1 << ((y % n) * n + (x % n))
+                let tile = (y / n) * tilesPerRow + x / n
+                let bit = (y % n) * n + x % n
+                result[tile] |= 1 << bit
             }
         }
         return result
@@ -194,9 +200,8 @@ final class TileRenderer {
     // Every published surface is immutable. Dropping the old layer contents
     // lets the compositor retire it without racing a write to the next frame.
     private static func allocate(_ index: Int, mask: UInt64, width: Int, height: Int,
-                                 columns: Int, device: MTLDevice) throws -> Allocation {
+                                 tilesPerRow: Int, device: MTLDevice) throws -> Allocation {
         let n = Self.blocksPerSide
-        let across = (columns + n - 1) / n
         var left = n, right = 0, top = n, bottom = 0
         var bits = mask
         while bits != 0 {
@@ -208,8 +213,8 @@ final class TileRenderer {
             bits &= bits - 1
         }
         let side = MotionMask.tileSize
-        let x = (index % across * n + left) * side
-        let y = (index / across * n + top) * side
+        let x = (index % tilesPerRow * n + left) * side
+        let y = (index / tilesPerRow * n + top) * side
         let w = min(width - x, (right - left) * side)
         let h = min(height - y, (bottom - top) * side)
         var buffer: CVPixelBuffer?
@@ -230,8 +235,8 @@ final class TileRenderer {
     }
 
     private func prepare(_ indices: [Int], masks: [UInt64]) throws -> [Allocation] {
-        let make: @Sendable (Int) throws -> Allocation = { [gpu, width, height, columns] i in
-            try Self.allocate(i, mask: masks[i], width: width, height: height, columns: columns, device: gpu.device)
+        let make: @Sendable (Int) throws -> Allocation = { [gpu, width, height, tilesPerRow] i in
+            try Self.allocate(i, mask: masks[i], width: width, height: height, tilesPerRow: tilesPerRow, device: gpu.device)
         }
         let workers = min(4, indices.count / 8)
         guard workers > 1 else { return try indices.map(make) }
@@ -261,13 +266,16 @@ final class TileRenderer {
         let next = layout()
         var patches = [TilePatch]()
         var writes = [Int]()
-        let across = (columns + Self.blocksPerSide - 1) / Self.blocksPerSide
         let tileWidth = MotionMask.tileSize * Self.blocksPerSide
         for i in next.indices {
-            let x = (i % across) * tileWidth
-            if next[i] == masks[i] && (x >= refreshWidth || next[i] == 0) { continue }
-            if next[i] == 0 { patches.append(.remove(i)) }
-            else { writes.append(i) }
+            if next[i] == 0 {
+                if masks[i] != 0 { patches.append(.remove(i)) }
+                continue
+            }
+            let leftEdge = (i % tilesPerRow) * tileWidth
+            if next[i] != masks[i] || leftEdge < refreshWidth {
+                writes.append(i)
+            }
         }
         guard !writes.isEmpty else {
             masks = next

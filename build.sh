@@ -8,14 +8,14 @@ stage=
 trap 'rm -rf -- "$tmp"; if [[ -n "$stage" ]]; then rm -rf -- "$stage"; fi' EXIT
 app="$tmp/OLEDTrim.app"
 mkdir -p "$tmp/Trim.iconset" "$app/Contents/"{MacOS,Resources}
-swiftc -target arm64-apple-macos14.4 -swift-version 5 -O -whole-module-optimization Sources/*.swift Tests/*.swift -o "$app/Contents/MacOS/OLEDTrim"
+swiftc -target arm64-apple-macos14.4 -swift-version 5 -O -whole-module-optimization Sources/*.swift -o "$app/Contents/MacOS/OLEDTrim"
 cp Sources/Trim.metal "$app/Contents/Resources/"
 cp Info.plist "$app/Contents/"
 swift Tools/Icon.swift "$tmp/Trim.iconset"
 iconutil -c icns "$tmp/Trim.iconset" -o "$app/Contents/Resources/OLEDTrim.icns"
 codesign --force -s - --identifier local.oledtrim.mac "$app"
 codesign --verify --strict "$app"
-"$app/Contents/MacOS/OLEDTrim" --self-test
+bash Tools/check-renderer.sh --self-test
 # Stage a clean package on the destination volume. Never merge into a live
 # bundle. On a successful swap the old package is inside our temporary folder.
 parent=$(dirname "$out")

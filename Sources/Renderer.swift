@@ -1,6 +1,5 @@
 import AppKit
 import Metal
-import QuartzCore
 import CoreVideo
 
 struct Failure: LocalizedError {
@@ -154,19 +153,6 @@ final class Renderer: @unchecked Sendable {
         spec.fragmentFunction = lib.makeFunction(name: "trim")
         spec.colorAttachments[0].pixelFormat = Self.format
         renderPipeline = try gpu.makeRenderPipelineState(descriptor: spec)
-    }
-
-    @MainActor func makeOverlayLayer() -> CAMetalLayer {
-        let layer = CAMetalLayer()
-        layer.device = device
-        layer.maximumDrawableCount = 2
-        layer.framebufferOnly = false
-        layer.allowsNextDrawableTimeout = true
-        layer.pixelFormat = Self.format
-        layer.isOpaque = false
-        layer.colorspace = Self.space
-        layer.presentsWithTransaction = false
-        return layer
     }
 
     func draw(_ source: MTLTexture, to dest: MTLTexture, _ options: Options,

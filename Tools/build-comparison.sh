@@ -20,7 +20,8 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 } > "$stage/Reference.swift"
 
 swiftc -target arm64-apple-macos14.4 -swift-version 5 -D LIVE_COMPARISON -O -whole-module-optimization \
-    Sources/*.swift Tests/*.swift "$stage/Reference.swift" -o "$app/Contents/MacOS/OLEDTrim"
+    Sources/{DisplayCapture,Displays,Live,Renderer,SingleInstance,Tiles}.swift \
+    Tests/{LiveProbe,Overlay}.swift "$stage/Reference.swift" -o "$app/Contents/MacOS/OLEDTrim"
 cp Info.plist "$app/Contents/"
 plutil -replace CFBundleIdentifier -string local.oledtrim.tilesprobe "$app/Contents/Info.plist"
 plutil -replace CFBundleName -string 'OLEDTrim Tile Test' "$app/Contents/Info.plist"

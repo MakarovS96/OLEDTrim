@@ -378,6 +378,22 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
         paint(submit: submit)
     }
 
+    // Only new captures reset the timers. Repainting an idle frame must
+    // let the original deadlines expire, even while a slider is moving.
+    private func didEncodeScan(at now: DispatchTime) {
+        freshInput = false
+        pendingRects = nil
+        if confirmAfter == nil {
+            confirmAfter = now + .milliseconds(Int(MotionMask.holdMS))
+        }
+        for delay in [MotionMask.textHoldMS, MotionMask.holdMS] {
+            let deadline = now + .milliseconds(Int(delay))
+            if settleDeadlines.updateValue(deadline, forKey: delay) == nil {
+                scheduleSettle(delay, at: deadline)
+            }
+        }
+    }
+
     // One pending wake-up per hold duration, even during continuous capture.
     // If the desktop goes idle, text and video can still settle independently.
     private func scheduleSettle(_ delay: UInt32, at deadline: DispatchTime) {
@@ -413,17 +429,7 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
             let cmd = try grid.scan(input.texture, options, repeated: !freshInput,
                                     dirtyRects: pendingRects,
                                     nowMS: now.uptimeNanoseconds / 1_000_000)
-            if freshInput {
-                freshInput = false
-                pendingRects = nil
-                if confirmAfter == nil { confirmAfter = now + .milliseconds(Int(MotionMask.holdMS)) }
-                for delay in [MotionMask.textHoldMS, MotionMask.holdMS] {
-                    let deadline = now + .milliseconds(Int(delay))
-                    if settleDeadlines.updateValue(deadline, forKey: delay) == nil {
-                        scheduleSettle(delay, at: deadline)
-                    }
-                }
-            }
+            if freshInput { didEncodeScan(at: now) }
             let canConfirm = confirmAfter.map { now >= $0 } ?? false
             isDrawing = true
             cmd.addCompletedHandler { [weak self] result in
@@ -584,7 +590,10 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
         }) { [weak self] error in
             DispatchQueue.main.async {
                 guard let self, !self.ended, self.visibility.permits(generation) else { return }
-                if let error { self.callback?(error); return }
+                if let error {
+                    self.callback?(error)
+                    return
+                }
                 guard Target.available().contains(self.target) else {
                     self.callback?(Failure("The selected display changed."))
                     return
