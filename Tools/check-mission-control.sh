@@ -3,6 +3,8 @@
 # Y +0.14, X 0, Right half only off. Requires existing screen access.
 # Default: at READY enter Mission Control, then return to the same desktop.
 # --control: repeat the same two window closures without Mission Control.
+# --observe: measure 32 edits, a 30 Hz burst and recovery in the composite.
+# This mode is automatic. Do not enter Mission Control during observation.
 # --comparison: check the temporary OLEDTrim Tile Test app on the same display.
 # --samples alone: show a static backdrop on one external display for 45 seconds
 # for two consecutive --short probes. No capture or Mission Control checks.

@@ -23,13 +23,18 @@ struct Options: Equatable {
     var red = SIMD2<Float>.zero
     var green = SIMD2<Float>.zero
     var blue = SIMD2<Float>.zero
+
+    var hasCorrection: Bool {
+        offset != 0 || horizontal != 0 || red != .zero || green != .zero || blue != .zero
+    }
 }
 
-// Each live feed owns a small GPU countdown per tile. No CPU readback.
+// Each live feed owns two countdowns per block. Only the expanded delay is shared.
 // Dispatches and draws share the same ordered Metal command queue.
 final class MotionMask {
     static let holdMS: UInt32 = 250
     static let textHoldMS: UInt32 = 100
+    static let isolatedTextMS: UInt32 = 50
     static let tileSize = 32
     let groups: MTLSize
     let remaining: MTLBuffer
@@ -40,9 +45,10 @@ final class MotionMask {
         let side = Self.tileSize
         let columns = (width + side - 1) / side, rows = (height + side - 1) / side
         groups = MTLSize(width: columns, height: rows, depth: 1)
-        guard let buffer = device.makeBuffer(length: columns * rows * MemoryLayout<UInt32>.stride,
+        // MotionTimer in Trim.metal packs both countdowns into four bytes.
+        guard let buffer = device.makeBuffer(length: columns * rows * MemoryLayout<SIMD2<UInt16>>.stride,
                                              options: .storageModePrivate),
-              let mask = device.makeBuffer(length: columns * rows, options: .storageModePrivate)
+              let mask = device.makeBuffer(length: columns * rows, options: .storageModeShared)
         else { throw Failure("Could not create the motion mask.") }
         remaining = buffer
         excluded = mask
@@ -122,7 +128,9 @@ final class Renderer: @unchecked Sendable {
     private let writePipeline: MTLComputePipelineState
     private let motionPipeline: MTLComputePipelineState
     let expandMotionPipeline: MTLComputePipelineState
+    let prepareScan: MTLComputePipelineState
     let scanBlocks: MTLComputePipelineState
+    let prepareInk: MTLComputePipelineState
     let findInk: MTLComputePipelineState
     let writeTile: MTLComputePipelineState
     static let format: MTLPixelFormat = .bgra8Unorm_srgb
@@ -144,7 +152,9 @@ final class Renderer: @unchecked Sendable {
         motionPipeline = try makeComputePipeline("detectMotion")
         expandMotionPipeline = try makeComputePipeline("expandMotion")
         writePipeline = try makeComputePipeline("writeTrim")
+        prepareScan = try makeComputePipeline("prepareScan")
         scanBlocks = try makeComputePipeline("scanBlocks")
+        prepareInk = try makeComputePipeline("prepareInk")
         findInk = try makeComputePipeline("findInk")
         writeTile = try makeComputePipeline("writeTile")
 

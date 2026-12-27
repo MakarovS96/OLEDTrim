@@ -13,9 +13,18 @@ draw() {
     local mode=--render
     if [[ -f "$root/Sources/Tiles.swift" ]]; then
         inputs+=(-D TILED "$root/Sources/Tiles.swift")
+        if [[ -f "$root/Sources/DamageMap.swift" ]]; then
+            inputs+=("$root/Sources/DamageMap.swift")
+        fi
+        if grep -q 'let pool = TilePool()' "$root/Sources/Tiles.swift"; then
+            inputs+=(-D RECYCLE_TILES)
+        fi
         if [[ "$2" == candidate ]] && grep -q 'var adaptive:' "$root/Sources/Renderer.swift"; then
             inputs+=(-D ADAPTIVE)
             checkAdaptive=true
+            if grep -q 'isolatedTextMS' "$root/Sources/Renderer.swift"; then
+                inputs+=(-D ISOLATED_TEXT)
+            fi
         fi
         if [[ "$2" == candidate ]] && grep -q 'dirtyRects:' "$root/Sources/Tiles.swift"; then
             inputs+=(-D DAMAGE_HINTS)

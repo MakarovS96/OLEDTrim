@@ -164,7 +164,13 @@ private func expect(_ result: Bool, _ reason: String) throws {
     try checkMotion(gpu)
     try checkMotion(gpu, horizontal: true)
     try checkColorEdges(gpu)
+    try checkCoveragePacking()
+    try checkDamageMap(gpu)
+    try checkTileReuse()
     try checkTiles(gpu)
+    try checkEdgeTiming(gpu)
+    try checkVideoBatching(gpu)
+    try checkZeroProfile(gpu)
     try checkPreviews(gpu)
     try checkCaptureTexture(gpu)
 }
@@ -362,6 +368,129 @@ private func commitAndWait(_ command: MTLCommandBuffer) throws {
     if let error = command.error { throw error }
 }
 
+private func checkTileReuse() throws {
+    for (count, cpus, expected) in [(1, 10, 1), (15, 8, 1), (16, 8, 2), (50, 14, 4),
+                                    (90, 6, 6), (160, 14, 10), (160, 1, 1)] {
+        try expect(TileRenderer.workerCount(for: count, processors: cpus) == expected,
+                   "Wrong allocation parallelism for tile count \(count) on \(cpus) CPUs")
+    }
+
+    func surface(_ size: Int) throws -> IOSurfaceRef {
+        var buffer: CVPixelBuffer?
+        let properties = [kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any]]
+        guard CVPixelBufferCreate(nil, size, size, kCVPixelFormatType_32BGRA,
+                                  properties as CFDictionary, &buffer) == kCVReturnSuccess,
+              let buffer, let image = CVPixelBufferGetIOSurface(buffer)?.takeUnretainedValue()
+        else { throw Failure("Failed to create a test surface") }
+        return image
+    }
+
+    let pool = TilePool()
+    let first = try surface(64)
+    pool.recycle([first])
+    try expect(pool.take(width: 64, height: 32) == nil, "Reused an incorrectly sized tile")
+    IOSurfaceIncrementUseCount(first)
+    let busy = pool.take(width: 64, height: 64)
+    IOSurfaceDecrementUseCount(first)
+    try expect(busy == nil, "Reused a busy compositor surface")
+    try expect(pool.take(width: 64, height: 64) === first, "Free surface was not reused")
+    try expect(pool.take(width: 64, height: 64) == nil, "Reused the same surface twice")
+
+    for size in [32, 256] {
+        let images = try (0...TilePool.countLimit).map { _ in try surface(size) }
+        pool.recycle(images)
+        var count = 0
+        while pool.take(width: size, height: size) != nil { count += 1 }
+        let expected = min(TilePool.countLimit, TilePool.byteLimit / IOSurfaceGetAllocSize(images[0]))
+        try expect(count == expected, "Tile pool exceeded its bounds or discarded reusable surfaces")
+    }
+}
+
+private func checkCoveragePacking() throws {
+    // All 3^8 combinations of moving, empty and ink blocks.
+    for pattern in 0..<6561 {
+        var remaining = pattern
+        var word: UInt64 = 0
+        var expected: UInt8 = 0
+        for i in 0..<8 {
+            let flag = remaining % 3
+            word |= UInt64(flag) << (i * 8)
+            if flag == 2 { expected |= 1 << i }
+            remaining /= 3
+        }
+        try expect(TileRenderer.packInk(word.littleEndian) == expected, "Coverage mask mismatch")
+    }
+}
+
+private func checkDamageMap(_ gpu: Renderer) throws {
+    // Odd dimensions leave a single pixel in the bottom-right block.
+    let groups = MTLSize(width: 17, height: 13, depth: 1)
+    let damage = try DamageMap(gpu.device, width: 513, height: 385, groups: groups)
+    let blockCount = groups.width * groups.height
+    let area = [CGRect(x: 224, y: 224, width: 64, height: 64)]
+    let dot = CGRect(x: 512, y: 384, width: 1, height: 1)
+
+    func expectScan(_ rects: [CGRect]?, at time: UInt64, blocks: Int, sparse: Bool) throws {
+        damage.update(rects, nowMS: time)
+        let bytes = damage.buffer.contents().assumingMemoryBound(to: UInt8.self)
+        let marked = (0..<blockCount).reduce(0) { $0 + Int(bytes[$1]) }
+        try expect(marked == blocks, "At \(time) ms expected \(blocks) dirty blocks, got \(marked)")
+        try expect(damage.sparse == sparse, "Unexpected scan mode at \(time) ms")
+    }
+
+    let raw = dot.dictionaryRepresentation
+    try expect(DamageMap.rectangles([raw]) == [dot], "Could not decode a rectangle dictionary")
+    try expect(DamageMap.rectangles([dot]) == [dot], "Could not decode a bridged rectangle")
+    try expect(DamageMap.rectangles([raw, ["X": 0]] as [Any]) == nil, "Accepted a corrupted damage list")
+    try expect(DamageMap.rectangles(Array(repeating: raw, count: 257)) == nil, "Accepted too many hints")
+
+    let merged = DamageMap.merging(area, [dot])
+    try expect(merged == area + [dot], "Lost damage when replacing a pending capture")
+    for gap: [CGRect]? in [nil, []] {
+        try expect(DamageMap.merging(gap, area) == nil, "Skipped a missing first interval")
+        try expect(DamageMap.merging(area, gap) == nil, "Skipped a missing second interval")
+    }
+    let atLimit = DamageMap.merging(Array(repeating: dot, count: 255), area)
+    try expect(atLimit?.count == 256, "Rejected a valid list at the damage limit")
+    try expect(DamageMap.merging(atLimit, area) == nil, "Exceeded the damage limit")
+
+    try expect(damage.needsFullScan(at: 0), "Skipped the initial scan")
+    try expect(damage.canCompare(area + [dot]), "Rejected small damage at the display edge")
+    let large = CGRect(x: 0, y: 0, width: 192, height: 192)
+    for unsafe in [[], [.null], [.zero], [dot.offsetBy(dx: 0.1, dy: 0)], [large, large],
+                   Array(repeating: dot, count: 17)] {
+        try expect(!damage.canCompare(unsafe), "Unsafe or excessive CPU comparison")
+    }
+    try expectScan(nil, at: 3000, blocks: blockCount, sparse: false)
+    try expect(!damage.needsFullScan(at: 3999) && damage.needsFullScan(at: 4000) &&
+               damage.needsFullScan(at: 2999), "Incorrect refresh deadline for unchanged frames")
+    try expectScan(merged, at: 3001, blocks: 5, sparse: true)
+    try expectScan(DamageMap.merging([.null], area), at: 3002, blocks: blockCount, sparse: false)
+    let dense = CGRect(x: 0, y: 0, width: 500, height: 300)
+    try expectScan([dense], at: 3003, blocks: 160, sparse: false)
+
+    // Moving the clock backwards forces a fresh baseline.
+    let reasons = ["initial", "periodic", "noUsableHints", "invalidBounds", "allDirty"]
+    let before = reasons.map { ProbeTiming.shared.value("scan.full." + $0) }
+    try expectScan(nil, at: 660, blocks: blockCount, sparse: false)
+    try expectScan(area, at: 661, blocks: 4, sparse: true)
+    try expectScan([dot, dot], at: 662, blocks: 1, sparse: true)
+    let crossing = CGRect(x: 31.5, y: 31.5, width: 1, height: 1)
+    try expectScan([crossing], at: 663, blocks: 4, sparse: true)
+    try expectScan([dot], at: 1660, blocks: blockCount, sparse: false)
+    try expectScan([], at: 1661, blocks: blockCount, sparse: false)
+    try expectScan([dot, .null], at: 1662, blocks: blockCount, sparse: false)
+    let outside = CGRect(x: -1, y: 0, width: 1, height: 1)
+    try expectScan([outside], at: 1663, blocks: blockCount, sparse: false)
+    let full = CGRect(x: 0, y: 0, width: 513, height: 385)
+    try expectScan([full], at: 1664, blocks: blockCount, sparse: false)
+    for (i, reason) in reasons.enumerated() {
+        let expected = reason == "invalidBounds" ? 2 : 1
+        try expect(ProbeTiming.shared.value("scan.full." + reason) == before[i] + expected,
+                   "Wrong full scan count for " + reason)
+    }
+}
+
 private func checkTiles(_ gpu: Renderer) throws {
     let target = Target(id: 0, frame: CGRect(x: 0, y: 0, width: 513, height: 385), scale: 1,
                         refresh: 60, name: "Synthetic", vendor: 0, model: 0, serial: 0)
@@ -379,6 +508,7 @@ private func checkTiles(_ gpu: Renderer) throws {
     }
     let lines = try syntheticFrame(target, lines: true)
     let hold = UInt64(MotionMask.holdMS)
+    let skipped = ProbeTiming.shared.value("passes.skippedInk")
     guard try step(lines, at: 0).isEmpty, try step(lines, at: hold - 1, repeated: true).isEmpty
     else { throw Failure("Tiles appeared before the motion hold elapsed") }
     let added = try step(lines, at: hold, repeated: true)
@@ -387,6 +517,8 @@ private func checkTiles(_ gpu: Renderer) throws {
     guard added.count == 4, surfaces.count == 4, bytes > 0, bytes < target.width * target.height * 4
     else { throw Failure("Expected four small correction surfaces, got \(surfaces.count) using \(bytes) bytes") }
     guard try step(lines, at: hold + 1).isEmpty else { throw Failure("Unchanged tiles were rewritten") }
+    try expect(ProbeTiming.shared.value("passes.skippedInk") == skipped + 2,
+               "Expected to skip the ink pass before release and on unchanged input")
     // At width 513, pixel 256 belongs to the right half. Both right-side
     // surfaces must survive a split toggle, but not a simultaneous shift edit.
     options.split = 1
@@ -423,25 +555,280 @@ private func checkTiles(_ gpu: Renderer) throws {
         else { throw Failure("Video hold ended early or failed to restore") }
     }
 
-    let blockCount = 17 * 13
-    func scanned(_ rects: [CGRect]?, at time: UInt64) -> Int {
-        tiles.damage.update(rects, nowMS: time)
-        let bytes = tiles.damage.buffer.contents().assumingMemoryBound(to: UInt8.self)
-        return (0..<blockCount).reduce(0) { $0 + Int(bytes[$1]) }
+    // Clear the chart and let the region go quiet. A single new edit should
+    // settle on an idle desktop, even if a clean capture arrives in between.
+    let blank = try syntheticFrame(target)
+    let fast = UInt64(MotionMask.isolatedTextMS)
+    let unrelated = [CGRect(x: 1, y: 1, width: 1, height: 1)]
+    guard fast == 50, try step(blank, at: 1000).count == 4,
+          try step(lines, at: 1150, damage: area).isEmpty, tiles.nextReleaseMS == 50,
+          try step(lines, at: 1175, damage: unrelated).isEmpty, tiles.nextReleaseMS == 25,
+          try step(lines, at: 1150 + fast - 1, repeated: true).isEmpty, tiles.nextReleaseMS == 1,
+          try step(lines, at: 1150 + fast, repeated: true).count == 4, tiles.nextReleaseMS == nil
+    else { throw Failure("An isolated text edit missed the fast deadline") }
+
+    // Changes 70 ms apart must still count as motion after the short mask
+    // has expired. Clean frames and timer callbacks must not reset it.
+    guard try step(blank, at: 1220, damage: area).count == 4,
+          try step(lines, at: 1290, damage: area).isEmpty, tiles.nextReleaseMS == 100,
+          try step(lines, at: 1340, repeated: true).isEmpty,
+          try step(lines, at: 1389, damage: unrelated).isEmpty,
+          try step(lines, at: 1390, repeated: true).count == 4
+    else { throw Failure("Repeated changes bypassed the scrolling hold") }
+
+    let video = try syntheticFrame(target, lines: true, backdrop: .gradient)
+    guard try step(video, at: 1500).count == 4,
+          try step(lines, at: 1550).isEmpty, tiles.nextReleaseMS == 200,
+          try step(lines, at: 1749, repeated: true).isEmpty,
+          try step(lines, at: 1750, repeated: true).count == 4
+    else { throw Failure("A text edit shortened an active video hold") }
+
+    // A recycled tile with two opposite corners must lose its old center.
+    func dots(_ coordinates: [Int]) throws -> CVPixelBuffer {
+        let frame = try syntheticFrame(target)
+        guard CVPixelBufferLockBaseAddress(frame, []) == kCVReturnSuccess else { throw Failure("Lock failed") }
+        defer { CVPixelBufferUnlockBaseAddress(frame, []) }
+        guard let base = CVPixelBufferGetBaseAddress(frame) else { throw Failure("Missing test pixels") }
+        for p in coordinates { memset(base + p * CVPixelBufferGetBytesPerRow(frame) + 4 * p, 255, 4) }
+        return frame
     }
-    let dot = CGRect(x: 512, y: 384, width: 1, height: 1)
-    let raw = dot.dictionaryRepresentation
-    guard DamageMap.rectangles([raw]) == [dot], DamageMap.rectangles([dot]) == [dot],
-          DamageMap.rectangles([raw, ["X": 0]] as [Any]) == nil,
-          DamageMap.rectangles(Array(repeating: raw, count: 257)) == nil
-    else { throw Failure("Incorrect capture metadata decoding") }
-    guard scanned(nil, at: 660) == blockCount, scanned(area, at: 661) == 4,
-          scanned([dot, dot], at: 662) == 1,
-          scanned([CGRect(x: 31.5, y: 31.5, width: 1, height: 1)], at: 663) == 4,
-          scanned([dot], at: 1660) == blockCount, scanned([], at: 1661) == blockCount,
-          scanned([dot, .null], at: 1662) == blockCount,
-          scanned([CGRect(x: -1, y: 0, width: 1, height: 1)], at: 1663) == blockCount
-    else { throw Failure("Bad partial, overlapping, clipped or fallback damage map") }
+    func hasInk(_ surface: IOSurfaceRef, near p: Int) throws -> Bool {
+        guard IOSurfaceLock(surface, .readOnly, nil) == 0 else { throw Failure("Tile lock failed") }
+        defer { IOSurfaceUnlock(surface, .readOnly, nil) }
+        for y in (p-1)...(p+1) {
+            let pixel = IOSurfaceGetBaseAddress(surface) + y * IOSurfaceGetBytesPerRow(surface) + 4 * p
+            if pixel.load(as: UInt32.self) != 0 { return true }
+        }
+        return false
+    }
+    let filled = try dots([8, 120, 240])
+    _ = try step(filled, at: 2000)
+    guard let used = try step(filled, at: 2250, repeated: true).first?.surface,
+          IOSurfaceGetWidth(used) == 256, try hasInk(used, near: 120)
+    else { throw Failure("Expected a full tile with ink in the center") }
+    _ = try step(blank, at: 2300)
+    let reusedBefore = ProbeTiming.shared.value("surfaces.reused")
+    let emptyBefore = ProbeTiming.shared.value("blocks.empty")
+    tiles.pool.recycle([used])
+    let corners = try dots([8, 240])
+    _ = try step(corners, at: 2600, damage: [CGRect(x: 8, y: 8, width: 1, height: 1),
+                                          CGRect(x: 240, y: 240, width: 1, height: 1)])
+    guard let reused = try step(corners, at: 2650, repeated: true).first?.surface,
+          used === reused, try hasInk(reused, near: 8), try hasInk(reused, near: 240),
+          try !hasInk(reused, near: 120)
+    else { throw Failure("A recycled sparse tile lost ink or retained its old center") }
+
+    try expect(ProbeTiming.shared.value("surfaces.reused") == reusedBefore + 1 &&
+               ProbeTiming.shared.value("blocks.empty") == emptyBefore + 62,
+               "Expected 62 transparent blocks on one recycled tile")
+}
+
+// The same edit on a full block and a partial block should use the same
+// timer. A 4K screen ends in a 16-pixel row. Also exercise odd corners.
+private func checkEdgeTiming(_ gpu: Renderer) throws {
+    func check(_ w: Int, _ h: Int, x: Int, y: Int, expected: Int, gradient: Bool = false) throws {
+        let renderer = try TileRenderer(gpu, width: w, height: h)
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: Renderer.format,
+                                                            width: w, height: h, mipmapped: false)
+        desc.storageMode = .shared
+        desc.usage = .shaderRead
+        guard let image = gpu.device.makeTexture(descriptor: desc) else { throw Failure("No edge texture") }
+        let options = Options(offset: 0.14, pixels: 1, overlay: 1)
+        let region = MTLRegionMake2D(x, y, min(32, w-x), min(32, h-y))
+        func upload(_ pixels: [UInt32], to area: MTLRegion) {
+            pixels.withUnsafeBytes {
+                image.replace(region: area, mipmapLevel: 0, withBytes: $0.baseAddress!,
+                              bytesPerRow: area.size.width * 4)
+            }
+        }
+        upload(Array(repeating: 0xff000000, count: w*h), to: MTLRegionMake2D(0, 0, w, h))
+        try commitAndWait(renderer.scan(image, options, repeated: false, nowMS: 0))
+        var pixels = [UInt32](repeating: 0xff000000, count: region.size.width * region.size.height)
+        if gradient {
+            for i in pixels.indices { pixels[i] |= UInt32(20 + (i % region.size.width) % 16) * 0x010101 }
+        } else {
+            pixels[pixels.count-1] = 0xffffffff
+        }
+        upload(pixels, to: region)
+        let hint = CGRect(x: x, y: y, width: region.size.width, height: region.size.height)
+        try commitAndWait(renderer.scan(image, options, repeated: false, dirtyRects: [hint], nowMS: 300))
+        try expect(renderer.nextReleaseMS == expected, "Incorrect hold at \(x),\(y) on \(w)x\(h)")
+        try commitAndWait(renderer.scan(image, options, repeated: true, nowMS: UInt64(300 + expected)))
+        try expect(renderer.nextReleaseMS == nil, "Edge hold did not expire")
+        if expected == 50 {
+            pixels[pixels.count-1] = 0xff000000
+            upload(pixels, to: region)
+            try commitAndWait(renderer.scan(image, options, repeated: false, nowMS: 370))
+            try expect(renderer.nextReleaseMS == 100, "Repeated edge changes bypassed the scroll hold")
+        }
+    }
+    try check(160, 128, x: 64, y: 64, expected: 50)
+    try check(3840, 2160, x: 1920, y: 2144, expected: 50)
+    try check(145, 128, x: 128, y: 32, expected: 50)
+    try check(145, 111, x: 128, y: 96, expected: 50)
+    try check(145, 111, x: 128, y: 96, expected: 250, gradient: true)
+    try check(160, 112, x: 64, y: 96, expected: 250, gradient: true)
+    try check(129, 128, x: 128, y: 32, expected: 250)
+    try check(133, 101, x: 128, y: 96, expected: 250)
+}
+
+// Replace most of the picture with saturated pixels while a stationary
+// mark is visible. Only damage clear of the mark may be deferred.
+@MainActor private func checkVideoBatching(_ gpu: Renderer) throws {
+    let target = Target(id: 0, frame: CGRect(x: 0, y: 0, width: 512, height: 384), scale: 1,
+                        refresh: 120, name: "Synthetic", vendor: 0, model: 0, serial: 0)
+    let options = Options(offset: 0.14, pixels: 1, overlay: 1, adaptive: 1)
+    func frame(_ color: UInt32, mark: Bool) throws -> CVPixelBuffer {
+        let image = try syntheticFrame(target)
+        guard CVPixelBufferLockBaseAddress(image, []) == kCVReturnSuccess else { throw Failure("Lock failed") }
+        defer { CVPixelBufferUnlockBaseAddress(image, []) }
+        guard let base = CVPixelBufferGetBaseAddress(image) else { throw Failure("Missing video pixels") }
+        let pitch = CVPixelBufferGetBytesPerRow(image)
+        for y in 0..<target.height {
+            let row = (base + y * pitch).assumingMemoryBound(to: UInt32.self)
+            row.update(repeating: color, count: 384)
+        }
+        if mark { (base + 80 * pitch + 480 * 4).storeBytes(of: UInt32.max, as: UInt32.self) }
+        return image
+    }
+
+    let red = try frame(0xffff3030, mark: true)
+    let blue = try frame(0xff3030ff, mark: true)
+    let clear = try frame(0xff3030ff, mark: false)
+    let tiles = try TileRenderer(gpu, width: target.width, height: target.height)
+    let textures = try CaptureTextures(gpu.device)
+    func step(_ image: CVPixelBuffer, at ms: UInt64) throws {
+        let (holder, source) = try textures.wrap(image)
+        defer { withExtendedLifetime(holder) {} }
+        try commitAndWait(tiles.scan(source, options, repeated: false, nowMS: ms))
+        let update = try tiles.render(source)
+        if let write = update.command { try commitAndWait(write) }
+    }
+    try step(red, at: 0)
+    try step(red, at: 250)
+    try step(blue, at: 270)
+    let strip = CGRect(x: 0, y: 0, width: 384, height: target.height)
+    let edge = CGRect(x: 0, y: 0, width: 480, height: target.height)
+    let dot = CGRect(x: 480, y: 80, width: 1, height: 1)
+    try expect(tiles.canBatchVideo([strip]), "Static text outside a video blocked batching")
+    try expect(!tiles.canBatchVideo([target.frame]) && !tiles.canBatchVideo([strip, dot]) &&
+               !tiles.canBatchVideo([edge]) && !tiles.canBatchVideo([dot]) &&
+               !tiles.canBatchVideo([strip, .null]) && !tiles.canBatchVideo([]),
+               "Unsafe damage was deferred")
+    let caption = CGRect(x: 448.5, y: 64, width: 32, height: 32)
+    let margin = CGRect(x: 420, y: 0, width: 4, height: 4)
+    try expect(Feed.matches(red, blue, in: [margin, caption]), "Unchanged areas did not match")
+    try expect(!Feed.matches(blue, clear, in: [margin, caption]), "Missed a changed pixel in the last rectangle")
+    try expect(tiles.canBatchVideo([strip, caption]) { Feed.matches(red, blue, in: [$0]) },
+               "A redundant caption report blocked batching")
+    try expect(!tiles.canBatchVideo([strip, caption]) { Feed.matches(blue, clear, in: [$0]) },
+               "A one-pixel change in the caption was deferred")
+    try expect(!tiles.canBatchVideo([target.frame]) { _ in true }, "Compared an entire frame on the CPU")
+    try step(clear, at: 280)
+    try expect(tiles.canBatchVideo([target.frame]) && tiles.nextReleaseMS == 50, "Lost the shorter text deadline during video")
+    try step(clear, at: 430)
+    try expect(!tiles.canBatchVideo([target.frame]), "A short remaining hold was mistaken for active video")
+
+    // Feed a burst and pause on text. There is no extra capture to rescue
+    // a dropped last frame or a forgotten timer.
+    let layer = CALayer()
+    layer.frame = target.frame
+    let ready = DispatchSemaphore(value: 0)
+    let feed = Feed(gpu, layer, target, options) { error in if error == nil { ready.signal() } }
+    defer { feed.end() }
+    let blank = try syntheticFrame(target)
+    let lines = try syntheticFrame(target, lines: true)
+    feed.work.sync { feed.receive(blank) }
+    try waitForPanel("Video fixture did not start") { ready.wait(timeout: .now()) == .success }
+    let duplicate = try syntheticFrame(target)
+    try feed.work.sync {
+        let skipped = ProbeTiming.shared.value("captures.unchanged")
+        var submitted = false
+        feed.receive(duplicate, dirtyRects: [dot, caption]) { command in
+            submitted = true
+            command.commit()
+        }
+        try expect(!submitted && ProbeTiming.shared.value("captures.unchanged") == skipped + 1,
+                   "Unchanged damage submitted a Metal command")
+    }
+    let before = ProbeTiming.shared.value("captures.deferred")
+    for i in 0..<14 {
+        feed.work.sync { feed.receive(i.isMultiple(of: 2) ? clear : blank, dirtyRects: [target.frame]) }
+        events(0.006)
+    }
+    feed.work.sync { feed.receive(lines, dirtyRects: [target.frame]) }
+    try expect(ProbeTiming.shared.value("captures.deferred") > before, "No video analysis was deferred")
+    try waitForPanel("Correction did not return on the last frame after pause") {
+        layer.sublayers?.count == 4 && feed.work.sync { !feed.isDrawing }
+    }
+    try feed.work.sync {
+        var submitted = false
+        feed.receive(blank, dirtyRects: [target.frame]) { command in
+            submitted = true
+            command.commit()
+        }
+        try expect(submitted, "A visible correction survived the next large edit")
+    }
+    try waitForPanel("Resumed video left stale pixels") { (layer.sublayers ?? []).isEmpty }
+}
+
+@MainActor private func checkZeroProfile(_ gpu: Renderer) throws {
+    let target = Target(id: 0, frame: CGRect(x: 0, y: 0, width: 512, height: 384), scale: 1,
+                        refresh: 120, name: "Synthetic", vendor: 0, model: 0, serial: 0)
+    let layer = CALayer()
+    layer.frame = target.frame
+    let zero = Options(offset: 0, pixels: 1, overlay: 1, split: 1, adaptive: 1)
+    try expect(!zero.hasCorrection && Options(offset: 0, horizontal: 0.1).hasCorrection &&
+               Options(offset: 0, red: SIMD2(0, -0.1)).hasCorrection &&
+               Options(offset: 0, blue: SIMD2(0.1, 0)).hasCorrection, "Incorrect zero profile")
+    let ready = DispatchSemaphore(value: 0)
+    let interrupted = DispatchSemaphore(value: 0)
+    let skips = ProbeTiming.shared.value("captures.bypassed")
+    let feed = Feed(gpu, layer, target, zero) { error in
+        if error == nil { ready.signal() } else { interrupted.signal() }
+    }
+    defer { feed.end() }
+    let blank = try syntheticFrame(target)
+    let lines = try syntheticFrame(target, lines: true)
+    func send(_ image: CVPixelBuffer) throws {
+        try feed.work.sync {
+            var submitted = false
+            feed.receive(image) { _ in submitted = true }
+            try expect(!submitted, "Zero profile submitted a GPU scan")
+        }
+    }
+    try send(blank)
+    try waitForPanel("Zero profile did not confirm startup") { ready.wait(timeout: .now()) == .success }
+    try send(lines)
+    // A channel-only edit must restore the latest image without a new capture.
+    let rgb = Options(offset: 0, pixels: 1, overlay: 1, green: SIMD2(0, 0.14))
+    feed.update(rgb)
+    events(0.08)
+    try expect((layer.sublayers ?? []).isEmpty, "Returning from zero skipped the startup hold")
+    try waitForPanel("RGB trim did not restore the latest image") {
+        layer.sublayers?.count == 4 && feed.work.sync { !feed.isDrawing }
+    }
+    // Turn off while a scan is still queued. The old result must drain
+    // without leaving either its tiles or a pending motion timer on screen.
+    let pending: MTLCommandBuffer = try feed.work.sync {
+        var scan: MTLCommandBuffer?
+        feed.receive(lines) { scan = $0 }
+        guard let scan else { throw Failure("Expected an active scan before switching to zero") }
+        return scan
+    }
+    feed.update(zero)
+    feed.work.sync { pending.commit() }
+    try waitForPanel("Zero profile did not clear old output") {
+        (layer.sublayers ?? []).isEmpty && feed.work.sync { !feed.isDrawing }
+    }
+    try send(blank)
+    try send(lines)
+    try expect(ProbeTiming.shared.value("captures.bypassed") == skips + 4, "Wrong bypass count")
+    try expect(ready.wait(timeout: .now()) != .success, "Duplicate startup confirmation")
+    feed.work.sync { feed.stoppedFrame() }
+    feed.stoppedWithError(NSError(domain: SCStreamError.errorDomain, code: SCStreamError.Code.userStopped.rawValue))
+    try expect(interrupted.wait(timeout: .now()) == .success && feed.end() == .userStopped,
+               "Zero profile lost the capture interruption")
 }
 
 @MainActor private func events(_ seconds: Double) {
@@ -465,6 +852,32 @@ private func checkTiles(_ gpu: Renderer) throws {
 // Coalescing must preserve changes introduced by a frame that never reached
 // Metal. The replacement carries a small damage list far from the text.
 @MainActor private func checkPending(_ feed: Feed, _ layer: CALayer, _ target: Target, _ blank: CVPixelBuffer) throws {
+    // Each queued capture contributes a different half of the lines. The
+    // second image includes both halves, so all four tiles must settle.
+    let replacements = ProbeTiming.shared.value("captures.replaced")
+    let both = try syntheticFrame(target, lines: true)
+    let left = try syntheticFrame(target, lines: true)
+    guard CVPixelBufferLockBaseAddress(left, []) == kCVReturnSuccess else { throw Failure("Lock failed") }
+    if let base = CVPixelBufferGetBaseAddress(left) {
+        for y in 224..<288 { memset(base + y * CVPixelBufferGetBytesPerRow(left) + 256 * 4, 0, 32 * 4) }
+    }
+    CVPixelBufferUnlockBaseAddress(left, [])
+    try feed.work.sync {
+        var held: MTLCommandBuffer?
+        feed.receive(blank) { held = $0 }
+        guard let held else { throw Failure("No initial pending scan") }
+        feed.receive(left, dirtyRects: [CGRect(x: 224, y: 224, width: 32, height: 64)])
+        feed.receive(both, dirtyRects: [CGRect(x: 256, y: 224, width: 32, height: 64)])
+        held.commit()
+    }
+    try waitForPanel("Lost a pending damage interval") {
+        layer.sublayers?.count == 4 && feed.work.sync { !feed.isDrawing }
+    }
+    feed.work.sync { feed.receive(blank) }
+    try waitForPanel("Merged tiles were not removed") {
+        (layer.sublayers ?? []).isEmpty && feed.work.sync { !feed.isDrawing }
+    }
+
     weak var newest: NSObject?
     let first: MTLCommandBuffer = try feed.work.sync {
         var held: [MTLCommandBuffer] = []
@@ -494,6 +907,9 @@ private func checkTiles(_ gpu: Renderer) throws {
     guard newest != nil, let tiles = layer.sublayers, tiles.allSatisfy({
         $0.contents != nil && !$0.frame.isEmpty && $0.frame.width * $0.frame.height < layer.bounds.width * layer.bounds.height
     }) else { throw Failure("Missing idle input or invalid tile content or size") }
+
+    try expect(ProbeTiming.shared.value("captures.replaced") == replacements + 2,
+               "Replaced input count missed a capture interval")
 
     // Even without another capture, the final edit in a burst must win.
     for i in 1...60 {

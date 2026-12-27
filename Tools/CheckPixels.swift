@@ -32,7 +32,13 @@ private final class TileReadback {
         #endif
         let update = try renderer.render(source)
         if let command = update.command { try finish(command) }
-        for patch in update.patches { samples[patch.index] = patch.surface == nil ? nil : patch }
+        // Offscreen consumers release the old surface once the write completes.
+        for patch in update.patches {
+            #if RECYCLE_TILES
+            if let old = samples[patch.index]?.surface { renderer.pool.recycle([old]) }
+            #endif
+            samples[patch.index] = patch.surface == nil ? nil : patch
+        }
         let width = source.width, height = source.height
         var pixels = [UInt8](repeating: 0, count: width * height * 4)
         try pixels.withUnsafeMutableBytes { out in
@@ -142,7 +148,7 @@ private final class TileReadback {
     static func exercise(_ gpu: Renderer, _ options: Options) throws {
         let w = Int(options.pixels)*257, h = Int(options.pixels)*67
         // Compare both policies during movement and after both have settled.
-        // The intentional 100–249 ms difference is covered in checkTiles().
+        // The different text and video deadlines are exercised in checkTiles().
         let steps: [(UInt64, Int)] = [(0,0),(0,0),(0,0),(249,0),(250,0),(266,1),(283,2),(382,2),(533,2),(601,0),(901,0)]
         try sequence(gpu, width: w, height: h, inputs: [0, 1, 5].map { pattern(w, h, $0) },
                      steps: steps) { _ in options }
@@ -169,11 +175,13 @@ private final class TileReadback {
         }
         // Shift one white pixel inside a single motion block, preserving its
         // total brightness. Then erase the corner, clear the layer and restore it.
+        // Compare the common pre-settle interval at 49 ms, then the fully
+        // settled pixels. The timing tests cover 50–99 ms separately.
         let inputs = [marks(81), marks(82), marks(82, corner: false), blank]
         let steps: [(UInt64, Int)] = [
             (0,0), (0,0), (0,0), (249,0), (250,0), (266,0), (282,0), (298,0), (314,0),
-            (330,1), (429,1), (580,1), (596,2), (846,2), (862,3), (1112,3),
-            (1128,0), (1227,0), (1378,0), (1394,0)
+            (330,1), (379,1), (580,1), (596,2), (846,2), (862,3), (1112,3),
+            (1128,0), (1177,0), (1378,0), (1394,0)
         ]
         try sequence(gpu, width: w, height: h, inputs: inputs, steps: steps) { index in
             Options(offset: index == 6 ? -0.22 : 0.14, pixels: 2,
@@ -259,7 +267,67 @@ private final class TileReadback {
         try verify("trims only")
         settings = Options(offset: 0, overlay: 1)
         try verify("reset")
+
+        #if ISOLATED_TEXT
+        // Compare the early restored overlay against a direct shader draw.
+        // Older builds intentionally suppress these pixels for another 50 ms.
+        settings = adaptive
+        settings.overlay = 1
+        white.withUnsafeBytes {
+            src.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: $0.baseAddress!, bytesPerRow: row)
+        }
+        let expected = try gpu.sample(white, w, h, settings)
+        guard expected.contains(where: { $0 != 0 }),
+              try tiles.testSample(src, settings, nowMS: 500).allSatisfy({ $0 == 0 }),
+              try tiles.testSample(src, settings, nowMS: 549, repeated: true).allSatisfy({ $0 == 0 }),
+              try tiles.testSample(src, settings, nowMS: 550, repeated: true) == expected,
+              try tiles.testSample(src, settings, nowMS: 599, repeated: true) == expected
+        else { throw Failure("Incorrect overlay during the isolated text hold or early release.") }
+        print("PASS: isolated text is hidden at 49 ms and matches the direct draw at 50 and 99 ms")
+        #endif
+
         print("PASS: adaptive weighting, RGB trims, saturation, motion hold and repeated-frame tile refresh")
+    }
+    #endif
+
+    #if ISOLATED_TEXT && RECYCLE_TILES
+    // A 256 x 272 image has the same last block height as 3840 x 2160.
+    // Reuse a tile containing a center point for a pair of opposite corners.
+    static func checkRecycledPixels(_ gpu: Renderer) throws {
+        let w = 256, h = 272
+        let spec = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: Renderer.format,
+                                                           width: w, height: h, mipmapped: false)
+        spec.storageMode = .shared
+        spec.usage = .shaderRead
+        guard let src = gpu.device.makeTexture(descriptor: spec) else { throw Failure("No source texture") }
+        let tiles = try TileReadback(gpu, width: w, height: h)
+        let settings = Options(offset: 0.14, overlay: 1, adaptive: 1)
+        func image(_ points: [(Int, Int)]) -> [UInt8] {
+            var pixels = [UInt32](repeating: 0xff000000, count: w*h)
+            for (x, y) in points { pixels[y*w+x] = 0xffffffff }
+            return pixels.withUnsafeBytes { Array($0) }
+        }
+        func load(_ data: [UInt8], at time: UInt64) throws {
+            data.withUnsafeBytes {
+                src.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0,
+                            withBytes: $0.baseAddress!, bytesPerRow: w * 4)
+            }
+            guard try tiles.testSample(src, settings, nowMS: time).allSatisfy({ $0 == 0 })
+            else { throw Failure("A changed tile retained visible pixels") }
+        }
+        let first = image([(8,8), (120,120), (240,240)])
+        try load(first, at: 0)
+        guard try tiles.testSample(src, settings, nowMS: 250, repeated: true) == gpu.sample(first, w, h, settings)
+        else { throw Failure("Incorrect original tile") }
+        try load(image([]), at: 300)
+        let last = image([(8,8), (240,240), (120,264)])
+        try load(last, at: 800)
+        let expected = try gpu.sample(last, w, h, settings)
+        guard expected[(256*w*4)...].contains(where: { $0 != 0 }),
+              try tiles.testSample(src, settings, nowMS: 849, repeated: true).allSatisfy({ $0 == 0 }),
+              try tiles.testSample(src, settings, nowMS: 850, repeated: true) == expected
+        else { throw Failure("Incorrect partial row or stale pixels on a recycled tile") }
+        print("PASS: recycled corners and partial bottom row match every BGRA byte at 50 ms")
     }
     #endif
 
@@ -269,6 +337,9 @@ private final class TileReadback {
             #if ADAPTIVE
             if CommandLine.arguments.contains("--adaptive") {
                 try adaptive(gpu)
+                #if ISOLATED_TEXT && RECYCLE_TILES
+                try checkRecycledPixels(gpu)
+                #endif
                 return
             }
             #endif

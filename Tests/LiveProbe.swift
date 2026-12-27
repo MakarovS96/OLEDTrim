@@ -2,31 +2,6 @@ import AppKit
 import Darwin
 import ScreenCaptureKit
 
-// Only compiled into the separate comparison bundle. A changed frame ends
-// when the main thread applies the patches, before WindowServer scanout.
-final class ProbeTiming {
-    static let shared = ProbeTiming()
-    private let lock = NSLock()
-    private var unchanged = [Double]()
-    private var updated = [Double]()
-
-    func record(_ start: UInt64, changed: Bool) {
-        let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
-        lock.withLock {
-            if changed { updated.append(ms) } else { unchanged.append(ms) }
-        }
-    }
-
-    func report() {
-        let results = lock.withLock { [("scan", unchanged), ("apply", updated)] }
-        for (label, samples) in results where !samples.isEmpty {
-            let sorted = samples.sorted()
-            print(String(format: "%@ n=%d median=%.3f ms p95=%.3f ms", label,
-                         sorted.count, sorted[sorted.count / 2], sorted[(sorted.count * 95 - 1) / 100]))
-        }
-    }
-}
-
 // Both implementations run in the same signed test bundle, one at a time.
 // No Session or preferences. The external harness samples the reported PID.
 @main @MainActor final class LiveProbe: NSObject, NSApplicationDelegate {
@@ -38,16 +13,16 @@ final class ProbeTiming {
         let flags = CommandLine.arguments.dropFirst()
         guard !flags.isEmpty else { return }
         let mode = flags.first ?? ""
-        let seconds = flags.contains("--short") ? 18 : 65
+        let seconds = flags.contains("--short") ? 18 : 85
         let appURL = Bundle.main.bundleURL.resolvingSymlinksInPath()
         let stage = appURL.deletingLastPathComponent()
         guard flags.count == (seconds == 18 ? 2 : 1),
-              ["--live-probe", "--live-probe-reference", "--live-probe-adaptive", "--request-access", "--check-access"].contains(mode),
+              ["--live-probe", "--live-probe-reference", "--live-probe-adaptive", "--live-probe-zero", "--request-access", "--check-access"].contains(mode),
               Bundle.main.bundleIdentifier == "local.oledtrim.tilesprobe",
               appURL.lastPathComponent == "OLEDTrim Tile Test.app",
               stage.lastPathComponent.hasPrefix("OLEDTrimTiles."),
               ["/tmp", "/private/tmp"].contains(stage.deletingLastPathComponent().path) else {
-            print("Use --live-probe, --live-probe-adaptive or --live-probe-reference [--short], --check-access or --request-access.")
+            print("Use --live-probe, --live-probe-zero, --live-probe-adaptive or --live-probe-reference [--short], --check-access or --request-access.")
             exit(2)
         }
         if mode == "--request-access" || mode == "--check-access" {
@@ -135,7 +110,7 @@ final class ProbeTiming {
         try await prepareControls(on: target)
         try checkOverlay()
         let gpu = try Renderer()
-        let options = Options(offset: 0.14, pixels: Float(target.scale), overlay: 1,
+        let options = Options(offset: mode == "--live-probe-zero" ? 0 : 0.14, pixels: Float(target.scale), overlay: 1,
                               adaptive: mode == "--live-probe-adaptive" ? 1 : 0)
         let capture: any CaptureJob
         if mode == "--live-probe-reference" { capture = ReferenceLive(target, gpu, options) }

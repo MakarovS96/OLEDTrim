@@ -79,6 +79,78 @@ private final class Samples: NSView {
 }
 #endif
 
+#if LIVE_COMPARISON
+// Measure the composited marker independently of the renderer. Only retain
+// callback times and pixel counts from the verified test crop.
+private final class LatencyObserver: NSObject, SCStreamOutput {
+    struct Sample {
+        let time: Double
+        var bright = [0, 0]
+        var colored = [0, 0]
+    }
+    private let lock = NSLock()
+    private var samples: [Sample] = []
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
+        var frame = Sample(time: now)
+        guard type == .screen, sample.isValid,
+              let entries = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
+                as? [[SCStreamFrameInfo: Any]],
+              let code = entries.first?[.status] as? Int, SCFrameStatus(rawValue: code) == .complete,
+              let buffer = sample.imageBuffer,
+              CVPixelBufferGetWidth(buffer) == width * 2, CVPixelBufferGetHeight(buffer) == height * 2,
+              CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
+              CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return }
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(buffer) else { return }
+        for y in 32..<(height * 2) {
+            let row = (base + y * CVPixelBufferGetBytesPerRow(buffer)).assumingMemoryBound(to: UInt8.self)
+            for x in 16..<(width * 2 - 16) {
+                let b = Int(row[x*4]), g = Int(row[x*4+1]), r = Int(row[x*4+2])
+                let side = x / width
+                if g > 160 { frame.bright[side] += 1 }
+                if abs(g-r) > 10 && abs(g-b) > 10 { frame.colored[side] += 1 }
+            }
+        }
+        lock.withLock { samples.append(frame) }
+    }
+
+    func verify(_ moves: [Double], burst: Double, stop: Double) throws {
+        let frames = lock.withLock { samples }
+        var clear = [Double](), apply = [Double](), total = [Double]()
+        let ends = moves.dropFirst() + [burst]
+        for (i, start) in moves.enumerated() {
+            let side = i % 2, old = 1 - side
+            let end = ends[ends.startIndex + i]
+            let interval = frames.filter { $0.time >= start && $0.time < end }
+            guard let raw = interval.first(where: { $0.bright[side] > 700 }) else { throw Issue.timing }
+            let cleared = interval.filter { $0.time >= raw.time && $0.bright[old] < 5 && $0.colored[old] < 5 }
+            guard let removed = cleared.first, let ready = cleared.first(where: { $0.colored[side] > 1000 })
+            else { throw Issue.noCorrection }
+            clear.append(removed.time - raw.time)
+            apply.append(ready.time - raw.time)
+            total.append(ready.time - start)
+        }
+        for (label, values) in [("oldEdges", clear), ("visibleToCorrection", apply), ("requestToCorrection", total)] {
+            let sorted = values.sorted(), n = values.count
+            let median = (sorted[(n-1)/2] + sorted[n/2]) / 2
+            log(String(format: "%@ n=%d median=%.2f ms p95=%.2f ms", label, n, median * 1000,
+                       sorted[(n*95-1)/100] * 1000))
+        }
+        // Allow the previous overlay 100 ms to clear at the start of motion.
+        let moving = frames.filter { $0.time > burst + 0.1 && $0.time < stop && $0.bright.max()! > 700 }
+        let sides = moving.map { $0.bright[0] > $0.bright[1] }
+        let changes = zip(sides, sides.dropFirst()).filter { $0 != $1 }.count
+        guard changes >= 60 else { throw Issue.timing }
+        guard moving.allSatisfy({ $0.colored[0] + $0.colored[1] < 5 }) else { throw Issue.residual }
+        guard let resumed = frames.first(where: {
+            $0.time > stop && $0.colored[1] > 1000 && $0.bright[0] < 5 && $0.colored[0] < 5
+        }) else { throw Issue.noCorrection }
+        log(String(format: "motion changes=%d recovery=%.2f ms", changes, (resumed.time - stop) * 1000))
+    }
+}
+#endif
+
 private struct Window {
     let id: CGWindowID
     let pid: pid_t
@@ -355,7 +427,7 @@ private final class Probe {
 
     // Never ask for desktop pixels. The allowlist contains only our opaque test
     // windows and, for the composite, the verified foreground OLEDTrim layer.
-    private func capture(_ overlay: Bool) async throws -> [UInt8] {
+    private func captureSetup(_ overlay: Bool) async throws -> (SCContentFilter, SCStreamConfiguration) {
         let expected = try scene().filter { overlay || $0.pid == getpid() }
         let available = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
         guard let slot = available.displays.first(where: { $0.displayID == displayID && $0.frame == display })
@@ -379,6 +451,51 @@ private final class Probe {
         config.captureResolution = .best
         config.colorSpaceName = CGColorSpace.displayP3
         _ = try scene()
+        return (filter, config)
+    }
+
+    #if LIVE_COMPARISON
+    private func observe() async throws {
+        strip.phase = 3
+        try await wait(until: now + 0.8)
+        let (filter, config) = try await captureSetup(true)
+        config.minimumFrameInterval = CMTime(value: 1, timescale: 120)
+        let sink = LatencyObserver()
+        let queue = DispatchQueue(label: "OLEDTrim.observer", qos: .userInteractive)
+        let stream = SCStream(filter: filter, configuration: config, delegate: nil)
+        try stream.addStreamOutput(sink, type: .screen, sampleHandlerQueue: queue)
+        try await stream.startCapture()
+        var moves = [Double]()
+        let burst, stop: Double
+        do {
+            try await wait(until: now + 0.5)
+            for n in 0..<32 {
+                _ = try scene()
+                moves.append(now)
+                strip.phase = n.isMultiple(of: 2) ? 0 : 3
+                try await wait(until: now + 0.535)
+            }
+            _ = try scene()
+            burst = now
+            for tick in 0..<120 {
+                try await wait(until: burst + Double(tick) / 30)
+                strip.phase = tick.isMultiple(of: 2) ? 0 : 3
+            }
+            stop = now
+            try await wait(until: now + 0.68)
+            _ = try scene()
+        } catch {
+            try? await stream.stopCapture()
+            throw error
+        }
+        try await stream.stopCapture()
+        queue.sync {}
+        try sink.verify(moves, burst: burst, stop: stop)
+    }
+    #endif
+
+    private func capture(_ overlay: Bool) async throws -> [UInt8] {
+        let (filter, config) = try await captureSetup(overlay)
         let sample = try await SCScreenshotManager.captureSampleBuffer(contentFilter: filter, configuration: config)
         _ = try scene()
         guard let buffer = CMSampleBufferGetImageBuffer(sample),
@@ -443,8 +560,12 @@ private final class Probe {
     func run(control: Bool) async throws {
         guard let id = try layer(in: visibleWindows()) else { throw Issue.glass }
         glass = id
-        log("mode=\(control ? "control" : "mission") staticStrip=\(staticStrip) pid=\(pid) display=\(displayID) glass visible=true id=\(glass)")
+        let mode = arguments.contains("--observe") ? "observe" : (control ? "control" : "mission")
+        log("mode=\(mode) staticStrip=\(staticStrip) pid=\(pid) display=\(displayID) glass visible=true id=\(glass)")
         background.orderFrontRegardless()
+        #if LIVE_COMPARISON
+        if arguments.contains("--observe") { return try await observe() }
+        #endif
         show(.left)
         let startedAt = now
         try await wait(until: startedAt + 1.6)
@@ -479,7 +600,7 @@ private final class Probe {
 let arguments = Array(CommandLine.arguments.dropFirst())
 var allowed = ["--control", "--static-strip"]
 #if LIVE_COMPARISON
-allowed.append("--comparison")
+allowed += ["--comparison", "--observe"]
 if arguments == ["--samples"] || arguments == ["--moving-samples"] {
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)

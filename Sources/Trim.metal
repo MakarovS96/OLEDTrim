@@ -20,23 +20,36 @@ struct Options {
     float2 red, green, blue;
 };
 
+// Only hiddenMS suppresses correction. Remember recent changes even after
+// an isolated edit has settled, so slower scrolling retains the full hold.
+struct MotionTimer {
+    ushort hiddenMS;
+    ushort recentMS;
+};
+
+inline MotionTimer advance(MotionTimer timer, uint elapsedMS) {
+    timer.hiddenMS -= min(uint(timer.hiddenMS), elapsedMS);
+    timer.recentMS -= min(uint(timer.recentMS), elapsedMS);
+    return timer;
+}
+
 // One 16x16 group covers a 32x32 tile. Compare all four samples per
 // thread so a moving thin line cannot disappear into a downsampled average.
 kernel void detectMotion(texture2d<float, access::read> source [[texture(0)]],
                          texture2d<float, access::read> previous [[texture(1)]],
                          constant Options &o [[buffer(0)]],
-                         device uint *remaining [[buffer(1)]],
+                         device MotionTimer *timers [[buffer(1)]],
                          uint2 group [[threadgroup_position_in_grid]],
                          uint2 tid [[thread_position_in_threadgroup]],
                          uint lane [[thread_index_in_threadgroup]]) {
     uint2 size(source.get_width(), source.get_height());
     uint index = group.y * ((size.x + o.tileSize - 1) / o.tileSize) + group.x;
     if (o.elapsedMS == 0xffffffffu) {
-        if (lane == 0) remaining[index] = o.holdMS;
+        if (lane == 0) timers[index] = MotionTimer{ushort(o.holdMS), 0};
         return;
     }
     if (o.repeated) {
-        if (lane == 0) remaining[index] -= min(remaining[index], o.elapsedMS);
+        if (lane == 0) timers[index] = advance(timers[index], o.elapsedMS);
         return;
     }
     threadgroup atomic_uint changed;
@@ -56,25 +69,30 @@ kernel void detectMotion(texture2d<float, access::read> source [[texture(0)]],
     if (simd_is_first() && anyMoved) atomic_store_explicit(&changed, 1u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (lane == 0) {
-        uint age = remaining[index];
-        remaining[index] = atomic_load_explicit(&changed, memory_order_relaxed) != 0
-            ? o.holdMS : age - min(age, o.elapsedMS);
+        timers[index] = atomic_load_explicit(&changed, memory_order_relaxed) != 0
+            ? MotionTimer{ushort(o.holdMS), 0} : advance(timers[index], o.elapsedMS);
     }
 }
 
 // A one-tile border keeps stale edges out of the next part of a moving image.
+inline uchar blockDelay(uint2 tile, uint2 grid, device const MotionTimer *timers) {
+    uint2 lo = max(tile, uint2(1)) - 1;
+    uint2 hi = min(tile + 1, grid - 1);
+    ushort hiddenMS = 0;
+    for (uint y = lo.y; y <= hi.y; ++y)
+        for (uint x = lo.x; x <= hi.x; ++x)
+            hiddenMS = max(hiddenMS, timers[y * grid.x + x].hiddenMS);
+    // The border clears only after its last moving neighbor settles.
+    // Zero still means visible. All holds fit in one byte (maximum 250 ms).
+    return uchar(hiddenMS);
+}
+
 kernel void expandMotion(constant uint2 &grid [[buffer(0)]],
-                         device const uint *remaining [[buffer(1)]],
+                         device const MotionTimer *timers [[buffer(1)]],
                          device uchar *excluded [[buffer(2)]],
                          uint2 tile [[thread_position_in_grid]]) {
     if (any(tile >= grid)) return;
-    uint2 lo = max(tile, uint2(1)) - 1;
-    uint2 hi = min(tile + 1, grid - 1);
-    uint age = 0;
-    for (uint y = lo.y; y <= hi.y; ++y)
-        for (uint x = lo.x; x <= hi.x; ++x)
-            age |= remaining[y * grid.x + x];
-    excluded[tile.y * grid.x + tile.x] = age != 0;
+    excluded[tile.y * grid.x + tile.x] = blockDelay(tile, grid, timers);
 }
 
 inline float saturation(float3 rgb) {
@@ -129,33 +147,33 @@ inline float4 correct(float2 p, texture2d<float> source, constant Options &o,
     float4 pass = o.overlay > 0 ? float4(0) : float4(mid, 1);
 
     float2 shift = float2(o.horizontal, o.offset);
-    float2 d = sign(shift);
-    float c = saturation(mid);
+    float2 direction = sign(shift);
+    float chroma = saturation(mid);
     float3 adjusted;
     if (!trims && (o.horizontal == 0 || o.offset == 0)) {
         // Both modes use the same three reads for the common single-axis case.
-        float3 a = source.sample(s, p - d).rgb;
-        float3 b = source.sample(s, p + d).rgb;
-        c = max3(c, saturation(a), saturation(b));
+        float3 before = source.sample(s, p - direction).rgb;
+        float3 after = source.sample(s, p + direction).rgb;
+        chroma = max3(chroma, saturation(before), saturation(after));
         float amount = max(abs(shift.x), abs(shift.y)) * o.pixels;
-        float3 neighbor(a.r, b.g, a.b);
+        float3 neighbor(before.r, after.g, before.b);
         float3 scale = o.adaptive ? adaptiveScale(mid, neighbor) : float3(1);
         adjusted = mix(mid, neighbor, saturate(amount * scale));
     } else {
         float3 x = shift.x * float3(-1, 1, -1);
         float3 y = shift.y * float3(-1, 1, -1);
         if (o.adaptive) {
-            float2 dx(d.x, 0), dy(0, d.y);
+            float2 dx(direction.x, 0), dy(0, direction.y);
             float3 ax = source.sample(s, p - dx).rgb, bx = source.sample(s, p + dx).rgb;
             float3 ay = source.sample(s, p - dy).rgb, by = source.sample(s, p + dy).rgb;
             x *= adaptiveScale(mid, float3(ax.r, bx.g, ax.b));
             y *= adaptiveScale(mid, float3(ay.r, by.g, ay.b));
         }
-        adjusted.r = sampleChannel(source, p, mid, 0, (float2(x.r, y.r) + o.red) * o.pixels, c);
-        adjusted.g = sampleChannel(source, p, mid, 1, (float2(x.g, y.g) + o.green) * o.pixels, c);
-        adjusted.b = sampleChannel(source, p, mid, 2, (float2(x.b, y.b) + o.blue) * o.pixels, c);
+        adjusted.r = sampleChannel(source, p, mid, 0, (float2(x.r, y.r) + o.red) * o.pixels, chroma);
+        adjusted.g = sampleChannel(source, p, mid, 1, (float2(x.g, y.g) + o.green) * o.pixels, chroma);
+        adjusted.b = sampleChannel(source, p, mid, 2, (float2(x.b, y.b) + o.blue) * o.pixels, chroma);
     }
-    float mask = 1.f - smoothstep(.025f, .15f, c);
+    float mask = 1.f - smoothstep(.025f, .15f, chroma);
     float3 delta = abs(mid - adjusted);
     float change = max3(delta.x, delta.y, delta.z);
     mask *= smoothstep(.001f, .018f, change);
@@ -179,22 +197,68 @@ fragment float4 trim(float4 p [[position]], texture2d<float> source [[texture(0)
     return correct(p.xy, source, o, excluded);
 }
 
-// Live capture stores two position-sensitive sums per 32x32 block. The first
-// frame is always hidden. A repeated frame only advances the hold timer.
+// Each block has a single owner. Changed blocks advance their timers in
+// scanBlocks, while clean blocks need only this one thread.
+kernel void prepareScan(constant Options &o [[buffer(0)]],
+                        device MotionTimer *timers [[buffer(1)]],
+                        device const uchar *dirty [[buffer(2)]],
+                        device ushort2 *blocks [[buffer(3)]],
+                        device atomic_uint *count [[buffer(4)]],
+                        constant uint2 &grid [[buffer(5)]],
+                        uint2 group [[thread_position_in_grid]]) {
+    if (any(group >= grid)) return;
+    uint i = group.y * grid.x + group.x;
+    if (o.repeated || !dirty[i]) {
+        timers[i] = advance(timers[i], o.elapsedMS);
+    } else {
+        blocks[atomic_fetch_add_explicit(count, 1u, memory_order_relaxed)] = ushort2(group);
+    }
+}
+
+// One 16x16 threadgroup samples 2x2 pixels per thread. Keep this in
+// sync with MotionMask.tileSize on the CPU.
+constant uint blockSide = 32;
+
+inline uint blockColumns(uint width) {
+    return (width + blockSide - 1) / blockSide;
+}
+
+// Only count cells inside the image. A thin sliver of the last block
+// does not provide enough evidence to shorten the video hold.
+inline bool looksLikeText(uint2 extent, uint flatCells) {
+    uint2 cells = (extent + 1) / 2;
+    uint validCells = cells.x * cells.y;
+    return min(extent.x, extent.y) >= 4 && validCells >= 32 && flatCells * 2 >= validCells;
+}
+
+inline MotionTimer holdAfterChange(MotionTimer timer, bool text, uint2 textHolds, uint videoHold) {
+    uint textDelay = timer.recentMS == 0 ? textHolds.x : textHolds.y;
+    // A text edit must never cut short the video or startup hold.
+    timer.hiddenMS = max(timer.hiddenMS, ushort(text ? textDelay : videoHold));
+    timer.recentMS = ushort(textHolds.y);
+    return timer;
+}
+
+// Live capture stores two position-sensitive sums per 32x32 block.
 kernel void scanBlocks(texture2d<float, access::read> source [[texture(0)]],
                        constant Options &o [[buffer(0)]],
-                       device uint *remaining [[buffer(1)]],
+                       device MotionTimer *timers [[buffer(1)]],
                        device uint2 *history [[buffer(2)]],
                        device const uchar *dirty [[buffer(3)]],
-                       constant uint &textHoldMS [[buffer(4)]],
-                       uint2 group [[threadgroup_position_in_grid]],
+                       constant uint2 &textHolds [[buffer(4)]],
+                       device const ushort2 *blocks [[buffer(5)]],
+                       constant uint &sparse [[buffer(6)]],
+                       device const uint &count [[buffer(7)]],
+                       uint2 gid [[threadgroup_position_in_grid]],
                        uint2 tid [[thread_position_in_threadgroup]],
                        uint lane [[thread_index_in_threadgroup]]) {
     uint2 size(source.get_width(), source.get_height());
-    uint i = group.y * ((size.x + 31) / 32) + group.x;
-    // Clean blocks keep advancing their timers without reading the source.
-    if (o.repeated || !dirty[i]) {
-        if (lane == 0) remaining[i] -= min(remaining[i], o.elapsedMS);
+    uint columns = blockColumns(size.x);
+    if (sparse && gid.x >= count) return;
+    uint2 group = sparse ? uint2(blocks[gid.x]) : gid;
+    uint i = group.y * columns + group.x;
+    if (!sparse && !dirty[i]) {
+        if (lane == 0) timers[i] = advance(timers[i], o.elapsedMS);
         return;
     }
 
@@ -209,7 +273,7 @@ kernel void scanBlocks(texture2d<float, access::read> source [[texture(0)]],
     uint3 low = 65535, high = 0;
     for (uint y = 0; y < 2; ++y) {
         for (uint x = 0; x < 2; ++x) {
-            uint2 p = group * 32 + tid * 2 + uint2(x, y);
+            uint2 p = group * blockSide + tid * 2 + uint2(x, y);
             if (all(p < size)) {
                 uint3 rgb = uint3(source.read(p).rgb * 65535.f + .5f);
                 low = min(low, rgb);
@@ -234,61 +298,77 @@ kernel void scanBlocks(texture2d<float, access::read> source [[texture(0)]],
         atomic_fetch_add_explicit(&second, sums.y, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (lane == 0) {
-        uint2 next(atomic_load_explicit(&first, memory_order_relaxed),
-                   atomic_load_explicit(&second, memory_order_relaxed));
-        if (o.elapsedMS == 0xffffffffu) {
-            remaining[i] = o.holdMS;
-        } else {
-            uint age = remaining[i] - min(remaining[i], o.elapsedMS);
-            if (any(next != history[i])) {
-                bool text = atomic_load_explicit(&plainCells, memory_order_relaxed) >= 128;
-                // Never shorten a longer hold that is already in progress.
-                age = max(age, text ? textHoldMS : o.holdMS);
-            }
-            remaining[i] = age;
+    if (lane != 0) return;
+
+    uint2 next(atomic_load_explicit(&first, memory_order_relaxed),
+               atomic_load_explicit(&second, memory_order_relaxed));
+    if (o.elapsedMS == 0xffffffffu) {
+        // No previous sample. Initialize without reading uninitialized history.
+        timers[i] = MotionTimer{ushort(o.holdMS), 0};
+    } else {
+        MotionTimer timer = advance(timers[i], o.elapsedMS);
+        if (any(next != history[i])) {
+            uint2 extent = min(size - group * blockSide, uint2(blockSide));
+            uint flat = atomic_load_explicit(&plainCells, memory_order_relaxed);
+            timer = holdAfterChange(timer, looksLikeText(extent, flat), textHolds, o.holdMS);
         }
-        history[i] = next;
+        timers[i] = timer;
+    }
+    history[i] = next;
+}
+
+// Expand motion before selecting work. Coverage is zero for hidden blocks,
+// one for empty blocks and two for blocks containing corrected pixels.
+kernel void prepareInk(constant uint2 &grid [[buffer(0)]],
+                       device const MotionTimer *timers [[buffer(1)]],
+                       device uchar *excluded [[buffer(2)]],
+                       device uchar *coverage [[buffer(3)]],
+                       constant uint &refreshWidth [[buffer(4)]],
+                       device ushort2 *blocks [[buffer(5)]],
+                       device atomic_uint *count [[buffer(6)]],
+                       uint2 group [[thread_position_in_grid]]) {
+    if (any(group >= grid)) return;
+    uint i = group.y * grid.x + group.x;
+    uchar delay = blockDelay(group, grid, timers);
+    excluded[i] = delay;
+    if (delay) {
+        coverage[i] = 0;
+    } else if (group.x * blockSide < refreshWidth || coverage[i] == 0) {
+        blocks[atomic_fetch_add_explicit(count, 1u, memory_order_relaxed)] = ushort2(group);
     }
 }
 
-// One byte per block. Zero means moving, one is stationary and clear, two
-// contains corrected pixels. A changed neighbor also invalidates the block
-// because expandMotion includes a one-block border around all motion.
 kernel void findInk(texture2d<float> source [[texture(0)]],
                     constant Options &o [[buffer(0)]],
                     device const uchar *excluded [[buffer(1)]],
                     device uchar *coverage [[buffer(2)]],
-                    constant uint &refreshWidth [[buffer(3)]],
-                    uint2 group [[threadgroup_position_in_grid]],
+                    device const ushort2 *blocks [[buffer(3)]],
+                    device const uint &count [[buffer(4)]],
+                    uint2 workers [[threadgroups_per_grid]],
+                    uint2 slot [[threadgroup_position_in_grid]],
                     uint2 tid [[thread_position_in_threadgroup]],
                     uint lane [[thread_index_in_threadgroup]]) {
     uint2 size(source.get_width(), source.get_height());
-    uint i = group.y * ((size.x + 31) / 32) + group.x;
-    if (excluded[i]) {
-        if (lane == 0) coverage[i] = 0;
-        return;
-    }
+    uint columns = blockColumns(size.x);
     threadgroup atomic_uint ink;
-    if (lane == 0) {
-        // Broadcast the decision before updating coverage in place.
-        bool reuse = group.x * 32 >= refreshWidth && coverage[i] != 0;
-        atomic_store_explicit(&ink, reuse ? 3u : 1u, memory_order_relaxed);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (atomic_load_explicit(&ink, memory_order_relaxed) == 3u) return;
-    bool occupied = false;
-    for (uint y = 0; y < 2; ++y) {
-        for (uint x = 0; x < 2; ++x) {
-            uint2 p = group * 32 + tid * 2 + uint2(x, y);
-            if (all(p < size) && correct(float2(p) + .5f, source, o, excluded).a > 0)
-                occupied = true;
+    for (uint j = slot.x; j < count; j += workers.x) {
+        uint2 group = uint2(blocks[j]);
+        uint i = group.y * columns + group.x;
+        if (lane == 0) atomic_store_explicit(&ink, 1u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        bool occupied = false;
+        for (uint y = 0; y < 2; ++y) {
+            for (uint x = 0; x < 2; ++x) {
+                uint2 p = group * blockSide + tid * 2 + uint2(x, y);
+                if (all(p < size) && correct(float2(p) + .5f, source, o, excluded).a > 0)
+                    occupied = true;
+            }
         }
+        bool found = simd_any(occupied);
+        if (simd_is_first() && found) atomic_store_explicit(&ink, 2u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 0) coverage[i] = uchar(atomic_load_explicit(&ink, memory_order_relaxed));
     }
-    bool found = simd_any(occupied);
-    if (simd_is_first() && found) atomic_store_explicit(&ink, 2u, memory_order_relaxed);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (lane == 0) coverage[i] = uchar(atomic_load_explicit(&ink, memory_order_relaxed));
 }
 
 // Always sample in global screen coordinates, including diagonal neighbors
@@ -298,7 +378,13 @@ kernel void writeTile(texture2d<float> source [[texture(0)]],
                       constant Options &o [[buffer(0)]],
                       device const uchar *excluded [[buffer(1)]],
                       constant uint2 &origin [[buffer(2)]],
+                      device const uchar *coverage [[buffer(3)]],
                       uint2 pos [[thread_position_in_grid]]) {
     if (pos.x >= dest.get_width() || pos.y >= dest.get_height()) return;
-    dest.write(correct(float2(origin + pos) + .5f, source, o, excluded), pos);
+    uint2 pixel = origin + pos;
+    uint block = (pixel.y / blockSide) * blockColumns(source.get_width()) + pixel.x / blockSide;
+    // Recycled surfaces may still contain output from an unrelated tile.
+    float4 color = float4(0);
+    if (coverage[block] == 2) color = correct(float2(pixel) + .5f, source, o, excluded);
+    dest.write(color, pos);
 }

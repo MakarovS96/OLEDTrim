@@ -17,8 +17,8 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <key>LSUIElement</key><true/>
 </dict></plist>
 PLIST
-swiftc -target arm64-apple-macos14.4 -swift-version 5 -O -whole-module-optimization \
-    Sources/{Renderer,Tiles}.swift Tools/BenchmarkTiles.swift -o "$app/Contents/MacOS/BenchmarkTiles"
+swiftc -target arm64-apple-macos14.4 -swift-version 5 -D LIVE_COMPARISON -O -whole-module-optimization \
+    Sources/{DamageMap,Renderer,Tiles}.swift Tests/ProbeTiming.swift Tools/BenchmarkTiles.swift -o "$app/Contents/MacOS/BenchmarkTiles"
 codesign --force -s - "$app"
 codesign --verify --strict "$app"
 "$app/Contents/MacOS/BenchmarkTiles"
