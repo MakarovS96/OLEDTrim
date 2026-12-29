@@ -2,6 +2,11 @@ import AppKit
 import Metal
 import CoreVideo
 
+extension DispatchTime {
+    var uptimeMS: UInt64 { uptimeNanoseconds / 1_000_000 }
+    var uptimeUS: UInt64 { uptimeNanoseconds / 1_000 }
+}
+
 struct Failure: LocalizedError {
     let errorDescription: String?
     init(_ message: String) { errorDescription = message }
@@ -14,8 +19,8 @@ struct Options: Equatable {
     var overlay: Float = 0
     var split: Float = 0
     var tileSize: UInt32 = 0
-    var holdMS: UInt32 = 0
-    var elapsedMS: UInt32 = 0
+    var holdUS: UInt32 = 0
+    var elapsedUS: UInt32 = 0
     var horizontal: Float = 0
     var repeated: UInt32 = 0
     var adaptive: UInt32 = 0
@@ -35,41 +40,48 @@ final class MotionMask {
     static let holdMS: UInt32 = 250
     static let textHoldMS: UInt32 = 100
     static let isolatedTextMS: UInt32 = 50
+
+    // The GPU subtracts fractional frame intervals. Convert each fixed hold
+    // once so both sides keep the same precision until the block is released.
+    static let holdUS = holdMS * 1_000
+    static let textHoldUS = textHoldMS * 1_000
+    static let isolatedTextUS = isolatedTextMS * 1_000
     static let tileSize = 32
     let groups: MTLSize
     let remaining: MTLBuffer
     let excluded: MTLBuffer
-    private var lastMS: UInt64?
+    private var lastUS: UInt64?
 
     init(_ device: MTLDevice, width: Int, height: Int) throws {
         let side = Self.tileSize
         let columns = (width + side - 1) / side, rows = (height + side - 1) / side
         groups = MTLSize(width: columns, height: rows, depth: 1)
-        // MotionTimer in Trim.metal packs both countdowns into four bytes.
-        guard let buffer = device.makeBuffer(length: columns * rows * MemoryLayout<SIMD2<UInt16>>.stride,
+        // Match the two uint countdowns and the expanded uint delay in Trim.metal.
+        guard let buffer = device.makeBuffer(length: columns * rows * MemoryLayout<SIMD2<UInt32>>.stride,
                                              options: .storageModePrivate),
-              let mask = device.makeBuffer(length: columns * rows, options: .storageModeShared)
+              let mask = device.makeBuffer(length: columns * rows * MemoryLayout<UInt32>.stride,
+                                           options: .storageModeShared)
         else { throw Failure("Could not create the motion mask.") }
         remaining = buffer
         excluded = mask
     }
 
     func encode(_ cmd: MTLCommandBuffer, _ pipeline: MTLComputePipelineState, _ expand: MTLComputePipelineState,
-                source: MTLTexture, previous: MTLTexture?, nowMS: UInt64,
+                source: MTLTexture, previous: MTLTexture?, nowUS: UInt64,
                 params: inout Options) throws {
         guard let encoder = cmd.makeComputeCommandEncoder() else {
             throw Failure("Metal could not check for motion.")
         }
         params.tileSize = UInt32(Self.tileSize)
-        params.holdMS = Self.holdMS
+        params.holdUS = Self.holdUS
         params.repeated = source === previous ? 1 : 0
         // No previous image means no tile is known to be stationary yet.
-        if let lastMS, previous != nil, nowMS >= lastMS {
-            params.elapsedMS = UInt32(min(nowMS - lastMS, UInt64(Self.holdMS)))
+        if let lastUS, previous != nil, nowUS >= lastUS {
+            params.elapsedUS = UInt32(min(nowUS - lastUS, UInt64(Self.holdUS)))
         } else {
-            params.elapsedMS = .max
+            params.elapsedUS = .max
         }
-        lastMS = nowMS
+        lastUS = nowUS
         encoder.setComputePipelineState(pipeline)
         encoder.setTexture(source, index: 0)
         encoder.setTexture(previous ?? source, index: 1)
@@ -129,7 +141,11 @@ final class Renderer: @unchecked Sendable {
     private let motionPipeline: MTLComputePipelineState
     let expandMotionPipeline: MTLComputePipelineState
     let prepareScan: MTLComputePipelineState
+    let compareVisible: MTLComputePipelineState
     let scanBlocks: MTLComputePipelineState
+    #if LIVE_COMPARISON
+    let prepareRepeat: MTLComputePipelineState
+    #endif
     let prepareInk: MTLComputePipelineState
     let findInk: MTLComputePipelineState
     let writeTile: MTLComputePipelineState
@@ -142,7 +158,11 @@ final class Renderer: @unchecked Sendable {
         else { throw Failure("Metal or the Trim.metal shader file is unavailable.") }
         device = gpu
         queue = commands
-        let lib = try gpu.makeLibrary(source: String(contentsOf: url, encoding: .utf8), options: nil)
+        var source = try String(contentsOf: url, encoding: .utf8)
+        #if LIVE_COMPARISON
+        source = "#define TIMER_EXPERIMENT 1\n" + source
+        #endif
+        let lib = try gpu.makeLibrary(source: source, options: nil)
         func makeComputePipeline(_ name: String) throws -> MTLComputePipelineState {
             guard let function = lib.makeFunction(name: name) else {
                 throw Failure("The \(name) shader is missing.")
@@ -153,7 +173,11 @@ final class Renderer: @unchecked Sendable {
         expandMotionPipeline = try makeComputePipeline("expandMotion")
         writePipeline = try makeComputePipeline("writeTrim")
         prepareScan = try makeComputePipeline("prepareScan")
+        compareVisible = try makeComputePipeline("compareVisible")
         scanBlocks = try makeComputePipeline("scanBlocks")
+        #if LIVE_COMPARISON
+        prepareRepeat = try makeComputePipeline("prepareRepeat")
+        #endif
         prepareInk = try makeComputePipeline("prepareInk")
         findInk = try makeComputePipeline("findInk")
         writeTile = try makeComputePipeline("writeTile")
@@ -167,13 +191,13 @@ final class Renderer: @unchecked Sendable {
 
     func draw(_ source: MTLTexture, to dest: MTLTexture, _ options: Options,
               motion: MotionMask? = nil, previous: MTLTexture? = nil,
-              nowMS: UInt64 = DispatchTime.now().uptimeNanoseconds / 1_000_000) throws -> MTLCommandBuffer {
+              nowUS: UInt64 = DispatchTime.now().uptimeUS) throws -> MTLCommandBuffer {
         guard source.width == dest.width, source.height == dest.height,
               let command = queue.makeCommandBuffer()
         else { throw Failure("The frame size differs from the display size, or Metal is unavailable.") }
         var params = options
         try motion?.encode(command, motionPipeline, expandMotionPipeline,
-                           source: source, previous: previous, nowMS: nowMS, params: &params)
+                           source: source, previous: previous, nowUS: nowUS, params: &params)
         // Previews and the full-frame reference can be written directly.
         // Live output uses the cropped tile writer in TileRenderer.
         let usage = dest.usage

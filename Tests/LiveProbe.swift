@@ -6,6 +6,7 @@ import ScreenCaptureKit
 // No Session or preferences. The external harness samples the reported PID.
 @main @MainActor final class LiveProbe: NSObject, NSApplicationDelegate {
     private var job: (any CaptureJob)?
+    private var configuration: [Target] = []
     private var started = false
     private var controls: NSPanel?
 
@@ -31,6 +32,7 @@ import ScreenCaptureKit
             print(granted ? "Screen Recording allowed" : "Screen Recording permission needed")
             exit(granted ? 0 : 1)
         }
+        print("TIMER_VARIANT", TimerExperiment.active.rawValue)
         do {
             guard let owner = try SingleInstance.acquire() else {
                 throw Failure("Another live comparison is running.")
@@ -99,9 +101,13 @@ import ScreenCaptureKit
     @objc private func cancel() { finish(Failure("Live comparison stopped by the user.")) }
 
     private func start(mode: String, seconds: Int) async throws {
-        let targets = Target.available()
-        guard targets.count == 1, let target = targets.first else {
-            throw Failure("A live probe requires exactly one eligible external display.")
+        // Fail closed when a name is missing or ambiguous. Never pick
+        // the first external screen silently on a multi-display Mac.
+        configuration = Target.available().sorted { $0.id < $1.id }
+        let requested = ProcessInfo.processInfo.environment["OLEDTRIM_TEST_DISPLAY"]
+        let matches = configuration.filter { requested == nil || $0.name == requested }
+        guard matches.count == 1, let target = matches.first else {
+            throw Failure("Select one eligible external display with OLEDTRIM_TEST_DISPLAY.")
         }
         try checkOverlay()
         guard CGPreflightScreenCaptureAccess() else {
@@ -136,7 +142,7 @@ import ScreenCaptureKit
     }
 
     func applicationDidChangeScreenParameters(_ notification: Notification) {
-        guard let job, Target.available() != [job.target] else { return }
+        guard job != nil, Target.available().sorted(by: { $0.id < $1.id }) != configuration else { return }
         finish(Failure("The external display configuration changed."))
     }
 
@@ -156,6 +162,9 @@ import ScreenCaptureKit
             print("FAIL capture stopped before the comparison completed")
             exit(1)
         }
+        #if METAL_PROBE
+        MetalProbe.report()
+        #endif
         ProbeTiming.shared.report()
         print("DONE pid=\(getpid())")
         exit(0)

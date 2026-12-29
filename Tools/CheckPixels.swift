@@ -26,7 +26,13 @@ private final class TileReadback {
             CGRect(x: 250, y: 250, width: 13, height: 13),
             CGRect(x: source.width - 1, y: source.height - 1, width: 1, height: 1)
         ] : nil
+        #if MICROSECOND_TIMERS
+        try finish(renderer.scan(source, options, repeated: repeated, dirtyRects: dirty, nowUS: nowMS * 1_000))
+        #else
         try finish(renderer.scan(source, options, repeated: repeated, dirtyRects: dirty, nowMS: nowMS))
+        #endif
+        #elseif MICROSECOND_TIMERS
+        try finish(renderer.scan(source, options, repeated: repeated, nowUS: nowMS * 1_000))
         #else
         try finish(renderer.scan(source, options, repeated: repeated, nowMS: nowMS))
         #endif
@@ -114,8 +120,13 @@ private final class TileReadback {
         #endif
         var bytes = [UInt8](repeating: 0, count: w*h*4)
         func original(_ source: MTLTexture, _ params: Options, live: Bool, now: UInt64) throws {
+            #if MICROSECOND_TIMERS
+            let cmd = try gpu.draw(source, to:output, params, motion:live ? mask : nil,
+                                   previous:previous, nowUS:now * 1_000)
+            #else
             let cmd = try gpu.draw(source, to:output, params, motion:live ? mask : nil,
                                    previous:previous, nowMS:now)
+            #endif
             cmd.commit()
             cmd.waitUntilCompleted()
             if let error = cmd.error { throw error }

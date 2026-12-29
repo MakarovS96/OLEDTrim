@@ -48,4 +48,6 @@ Run `bash Tools/check-renderer.sh --panel-test` with one external display connec
 
 Run `bash Tools/benchmark-tiles.sh` for offscreen GPU timings and tile reuse. To measure visible correction latency, enable full-screen correction on one external 2× display with Y +0.14 and X 0, then run `bash Tools/check-mission-control.sh --observe`. This check requires screen recording access and takes about 24 seconds. Leave the test window visible.
 
+For a paired test with 0.7.2 (31), run `bash Tools/prepare-baseline.sh "$TMPDIR/OLEDTrim-31-$$"` and use the printed build command. Run `bash Tools/build-comparison.sh` here for the candidate. Both probes use the same recorder. Follow the [comparison procedure](Tools/Comparison.md) to match edits across captures.
+
 Keep the interface, documentation and release notes in English.

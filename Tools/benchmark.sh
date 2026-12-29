@@ -21,8 +21,10 @@ PLIST
 pipeline=LEGACY_RENDER
 if grep -q 'kernel void writeTrim' "$source_root/Sources/Trim.metal"; then pipeline=COMPUTE; fi
 echo "Output path: $pipeline"
+timers=LEGACY_TIMERS
+if grep -q 'var holdUS:' "$source_root/Sources/Renderer.swift"; then timers=MICROSECOND_TIMERS; fi
 swiftc -target arm64-apple-macos14.4 -swift-version 5 -O -whole-module-optimization -D "$pipeline" \
-    "$source_root/Sources/Renderer.swift" "$here/Benchmark.swift" -o "$app/Contents/MacOS/Benchmark"
+    -D "$timers" "$source_root/Sources/Renderer.swift" "$here/Benchmark.swift" -o "$app/Contents/MacOS/Benchmark"
 codesign --force -s - "$app"
 codesign --verify --strict "$app"
 for run in 1 2 3 4 5; do

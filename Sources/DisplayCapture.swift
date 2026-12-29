@@ -90,9 +90,15 @@ extension DisplayProfile {
     }
 
     func permissionDenied() {
+        release()
+        markPermissionMissing()
+        statusChanged()
+    }
+
+    func markPermissionMissing() {
         permissionMissing = true
         profile.enabled = false
-        fail("Allow Screen Recording for OLEDTrim, then quit and reopen the app.")
+        notice = "Allow Screen Recording for OLEDTrim, then quit and reopen the app."
     }
 
     func start(_ job: any CaptureJob, interactive: Bool) {
@@ -118,7 +124,7 @@ extension DisplayProfile {
 
     private func scheduleStartupTimeout(for job: any CaptureJob) {
         startupTimeout = Task { [weak self, weak job] in
-            do { try await Task.sleep(nanoseconds: 8_000_000_000) } catch { return }
+            do { try await Task.sleep(for: .seconds(8), clock: .suspending) } catch { return }
             guard let self, let job, self.live === job, job.needsStartupTimeout else { return }
             self.captureFailed(CaptureStartupError.firstFrameTimeout)
         }
@@ -142,7 +148,7 @@ extension DisplayProfile {
             turnOff()
             return
         }
-        if code == .userDeclined {
+        if reason == .permissionDenied {
             // Don't let a concurrent reconnect carry this permission denial
             // over to a fresh stream with a stale authorization check.
             permissionDenied()
@@ -207,7 +213,10 @@ extension DisplayProfile {
         live = nil
         running = false
         let reason = previous?.stop() ?? .allowResume
-        if reason == .userStopped || (reason == .unconfirmed && !displayInterrupted) {
+        // The stream delegate can record denial before its main-queue callback.
+        if reason == .permissionDenied {
+            markPermissionMissing()
+        } else if reason == .userStopped || (reason == .unconfirmed && !displayInterrupted) {
             profile.enabled = false
             notice = reason == .unconfirmed ? UnconfirmedStop().localizedDescription : ""
         }

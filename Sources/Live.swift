@@ -82,15 +82,18 @@ struct UnconfirmedStop: LocalizedError {
 }
 
 enum StopDisposition {
-    case allowResume, userStopped, unconfirmed
+    case allowResume, userStopped, permissionDenied, unconfirmed
 
     init(_ error: Error) {
         let reason = error as NSError
         if error is UnconfirmedStop {
             self = .unconfirmed
-        } else if reason.domain == SCStreamError.errorDomain,
-                  reason.code == SCStreamError.Code.userStopped.rawValue {
-            self = .userStopped
+        } else if reason.domain == SCStreamError.errorDomain {
+            switch SCStreamError.Code(rawValue: reason.code) {
+            case .userStopped: self = .userStopped
+            case .userDeclined: self = .permissionDenied
+            default: self = .allowResume
+            }
         } else {
             self = .allowResume
         }
@@ -127,10 +130,8 @@ enum StopDisposition {
     }
 
     static func captureInterval(for refresh: Int) -> CMTime {
-        // A second 1/120 throttle skipped refreshes on a 120 Hz display.
-        // At that rate let ScreenCaptureKit follow the display directly.
-        if refresh == 120 { return .zero }
-        return CMTime(value: 1, timescale: CMTimeScale(min(120, refresh)))
+        // Follow the display directly unless its mode exceeds the capture cap.
+        refresh <= 120 ? .zero : CMTime(value: 1, timescale: 120)
     }
 
     private func makeCaptureConfiguration() -> SCStreamConfiguration {
@@ -236,7 +237,7 @@ enum StopDisposition {
         // Covers an unresponsive old stream, a missing first image, and a
         // Metal command that never reaches presentation. No polling on idle.
         recoveryTimeout = Task { [weak self] in
-            do { try await Task.sleep(nanoseconds: 6_000_000_000) } catch { return }
+            do { try await Task.sleep(for: .seconds(6), clock: .suspending) } catch { return }
             guard let self, !self.ended, self.visibility.permits(stamp) else { return }
             self.callback?(Failure("The overlay did not recover. Turn correction on again."))
         }
@@ -259,7 +260,7 @@ enum StopDisposition {
             guard let self else { return }
             defer { self.connectionFinished() }
             do {
-                try await Task.sleep(nanoseconds: 120_000_000)
+                try await Task.sleep(for: .milliseconds(120), clock: .suspending)
                 guard !self.ended, self.visibility.permits(stamp) else { return }
                 guard try await self.stopRetiredStream(), self.visibility.permits(stamp) else { return }
                 try await self.openStream(stamp)
@@ -277,7 +278,7 @@ enum StopDisposition {
             try await stream.stopCapture()
         } catch {
             // If stopping failed, the user may have revoked capture.
-            if StopDisposition(error) == .userStopped { throw error }
+            if StopDisposition(error) != .allowResume { throw error }
             throw UnconfirmedStop()
         }
         self.stream = nil

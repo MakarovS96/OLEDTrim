@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.7.3 (unreleased)
+
+- Check visible text and its one-pixel border when motion settles. If a capture misses an edit, remove stale contours even when no more frames arrive.
+- Count overlapping damage reports once per 32 × 32 block. Keep the fixed tile pool from 0.7.2.
+- Sum motion statistics within SIMD groups and combine the partial sums using a group-local thread index.
+- Set fixed delays in milliseconds. Preserve microsecond precision for frame intervals and remaining block holds in Swift and Metal.
+- Follow the selected display mode and use the screen's maximum refresh rate when the mode reports no fixed rate. Keep the 120 fps capture limit on faster displays.
+- Recognize a steady average cadence across alternating short and long frames. Allow an intermediate release to share a scan with the next frame without postponing final release or verification.
+- Let a safe early capture share an existing wake at the exact intermediate release deadline. Exclude corrected pixels and their one-pixel margins. Limit the wait to one eighth of a refresh period or 1,000 µs, whichever is shorter.
+- Use one reschedulable timer per capture stream. Disarm it when a fresh scan takes over and recheck the deadline before drawing.
+- Recalculate the expected video wake on each capture. Accept a safe frame earlier if the next one may be late. Keep the original pause and text deadlines.
+- Check accumulated video damage against the latest coverage after a busy GPU pass. Clear changed text edges immediately.
+- Skip tile packing on consecutive video frames with no correction. Merge repeated reports of the same video rectangle.
+- Cache visible text regions, row offsets and the verification block map. Rebuild them when coverage or row padding changes.
+- Compare visible pixels in an existing Metal command after a layer update. Keep the CPU check as a fallback.
+- Combine checks with incoming frames during sustained motion. Keep a timer for the final frame if capture stops.
+- Keep correction off after macOS denies screen recording, including during sleep and display reconnection.
+- Load display profiles independently. Back up damaged settings before recovery and keep unknown displays off until configured.
+- Preserve calibration and split view when only one matching display remains. Ask before restarting correction after a profile conflict.
+- Show the current calibration trial's split setting in the menu and status icon. Restore both on cancellation or timeout.
+- Drive window tests from the target display's refresh callbacks. Record requested and observed positions separately, verify closure, and check capture latency and Metal commands over 200 µs.
+
 ## [0.7.2](https://github.com/MakarovS96/OLEDTrim/releases/tag/v0.7.2)
 
 - Skip Metal work when small reported changes match the previous capture byte for byte. Keep the periodic full scan.

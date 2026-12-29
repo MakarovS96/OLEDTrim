@@ -232,7 +232,7 @@ import SwiftUI
             // Allow a USB-C monitor time to reappear after wake.
             for _ in 0..<20 {
                 if !Target.available().isEmpty { break }
-                do { try await Task.sleep(nanoseconds: 250_000_000) } catch { return }
+                do { try await Task.sleep(for: .milliseconds(250), clock: .suspending) } catch { return }
             }
             guard !Task.isCancelled, let self, !self.quitting else { return }
             self.session.restore()

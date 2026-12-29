@@ -9,7 +9,7 @@ import Metal
     let renderer: TileRenderer
     var options = Options(offset: 0.14, pixels: 2, overlay: 1)
     var active: [Int: TilePatch] = [:]
-    var nowMS: UInt64 = 0
+    var nowUS: UInt64 = 0
 
     init(_ gpu: Renderer) throws {
         renderer = try TileRenderer(gpu, width: Self.width, height: Self.height)
@@ -33,8 +33,8 @@ import Metal
     }
 
     struct Sample {
-        let wallMS, gpuMS, writeMS: Double
-        let nextReleaseMS: Int?
+        let wallUS, gpuUS, writeUS: Double
+        let nextReleaseUS: Int?
         let patches, active, bytes: Int
     }
 
@@ -42,24 +42,24 @@ import Metal
         command.commit()
         command.waitUntilCompleted()
         if let error = command.error { throw error }
-        let ms = (command.gpuEndTime - command.gpuStartTime) * 1000
-        guard ms > 0 else { throw Failure("Missing GPU timing") }
-        return ms
+        let us = (command.gpuEndTime - command.gpuStartTime) * 1_000_000
+        guard us > 0 else { throw Failure("Missing GPU timing") }
+        return us
     }
 
-    func step(_ image: MTLTexture, after ms: UInt64, repeated: Bool = false,
+    func step(_ image: MTLTexture, after us: UInt64, repeated: Bool = false,
               dirtyRects: [CGRect]? = nil) throws -> Sample {
-        nowMS += ms
+        nowUS += us
         return try autoreleasepool {
             let start = DispatchTime.now().uptimeNanoseconds
-            var gpuMS = try finish(renderer.scan(image, options, repeated: repeated,
-                                                dirtyRects: dirtyRects, nowMS: nowMS))
-            let deadline = renderer.nextReleaseMS
+            var gpuUS = try finish(renderer.scan(image, options, repeated: repeated,
+                                                dirtyRects: dirtyRects, nowUS: nowUS))
+            let deadline = renderer.nextReleaseUS
             let result = try renderer.render(image)
-            var writeMS = 0.0
+            var writeUS = 0.0
             if let command = result.command {
-                writeMS = try finish(command)
-                gpuMS += writeMS
+                writeUS = try finish(command)
+                gpuUS += writeUS
             }
             var retired: [IOSurfaceRef] = []
             for patch in result.patches {
@@ -69,10 +69,10 @@ import Metal
                 active[patch.index] = patch.surface == nil ? nil : patch
             }
             if !retired.isEmpty { renderer.pool.recycle(retired) }
-            let wallMS = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+            let wallUS = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000
             let bytes = active.values.compactMap(\.surface).reduce(0) { $0 + IOSurfaceGetAllocSize($1) }
-            return Sample(wallMS: wallMS, gpuMS: gpuMS, writeMS: writeMS,
-                          nextReleaseMS: deadline, patches: result.patches.count,
+            return Sample(wallUS: wallUS, gpuUS: gpuUS, writeUS: writeUS,
+                          nextReleaseUS: deadline, patches: result.patches.count,
                           active: active.count, bytes: bytes)
         }
     }
@@ -85,7 +85,7 @@ import Metal
             return String(format: "%.3f/%.3f", median, values[(n * 95 - 1) / 100])
         }
         let last = samples.last!
-        print("\(label) n=\(samples.count) median/p95_ms endToEnd=\(stats(\.wallMS)) gpu=\(stats(\.gpuMS)) write=\(stats(\.writeMS))" +
+        print("\(label) n=\(samples.count) median/p95_us endToEnd=\(stats(\.wallUS)) gpu=\(stats(\.gpuUS)) write=\(stats(\.writeUS))" +
               " peak/final active=\(samples.map(\.active).max()!)/\(last.active)" +
               " bytes=\(samples.map(\.bytes).max()!)/\(last.bytes)")
     }
@@ -102,18 +102,18 @@ import Metal
         print("GPU \(gpu.device.name) \(width)x\(height) @2x Y=+0.14 X=0. Offscreen scan + optional write.")
         print("Bytes count active output IOSurfaces only. Excludes the idle pool, input, capture, UI and display memory.")
         fill(a, movingWidth: 0)
-        let hold = UInt64(MotionMask.holdMS)
+        let hold = UInt64(MotionMask.holdUS)
         let first = try bench.step(a, after: 0)
         let settled = try bench.step(a, after: hold, repeated: true)
-        guard first.active == 0, first.nextReleaseMS == Int(hold), settled.nextReleaseMS == nil,
+        guard first.active == 0, first.nextReleaseUS == Int(hold), settled.nextReleaseUS == nil,
               settled.active > 0, settled.bytes > 0 else { throw Failure("Missing initial settle") }
 
         // Exercise the timer-only path on a settled image separately
         // from fresh captures that happen to contain identical pixels.
         var repeats: [Sample] = []
         for i in 0..<132 {
-            let sample = try bench.step(a, after: 8, repeated: true)
-            guard sample.patches == 0, sample.active == settled.active, sample.nextReleaseMS == nil
+            let sample = try bench.step(a, after: 8_000, repeated: true)
+            guard sample.patches == 0, sample.active == settled.active, sample.nextReleaseUS == nil
             else { throw Failure("Idle repeat changed the output or requested another wake-up") }
             if i >= 32 { repeats.append(sample) }
         }
@@ -126,7 +126,7 @@ import Metal
             let damage = targeted ? [CGRect(x: 0, y: 0, width: area, height: height)] : nil
             var samples: [Sample] = []
             for i in 0..<132 {
-                let delta = UInt64((i+1)*1000/120 - i*1000/120)
+                let delta = UInt64((i + 1) * 1_000_000 / 120 - i * 1_000_000 / 120)
                 let sample = try bench.step(i.isMultiple(of: 2) ? b : a, after: delta, dirtyRects: damage)
                 if i >= 32 { samples.append(sample) }
             }
@@ -150,14 +150,14 @@ import Metal
             if i > 0 {
                 // Simulate a scroll burst instead of a single isolated edit.
                 let other = i.isMultiple(of: 2) ? b : a
-                _ = try bench.step(image, after: 8)
-                _ = try bench.step(other, after: 8)
-                _ = try bench.step(image, after: 8)
+                _ = try bench.step(image, after: 8_000)
+                _ = try bench.step(other, after: 8_000)
+                _ = try bench.step(image, after: 8_000)
             }
-            let pending = try bench.step(image, after: UInt64(MotionMask.textHoldMS) - 1, repeated: true)
+            let pending = try bench.step(image, after: UInt64(MotionMask.textHoldUS) - 1, repeated: true)
             let restored = try bench.step(image, after: 1, repeated: true)
-            let stable = try bench.step(image, after: 8, repeated: true)
-            guard pending.active == 0, pending.nextReleaseMS == 1, restored.nextReleaseMS == nil,
+            let stable = try bench.step(image, after: 8_000, repeated: true)
+            guard pending.active == 0, pending.nextReleaseUS == 1, restored.nextReleaseUS == nil,
                   restored.active == settled.active, restored.patches == settled.active,
                   stable.patches == 0, stable.bytes == restored.bytes else { throw Failure("Invalid pause recovery") }
             pauses.append(restored)
@@ -174,13 +174,13 @@ import Metal
         }
         var video: [Sample] = []
         for i in 0..<132 {
-            let sample = try bench.step(i.isMultiple(of: 2) ? b : a, after: 8)
+            let sample = try bench.step(i.isMultiple(of: 2) ? b : a, after: 8_000)
             guard sample.active == 0 else { throw Failure("Video retained a text overlay") }
             if i >= 32 { video.append(sample) }
         }
-        let hidden = try bench.step(a, after: hold - 10, repeated: true)
-        let resumed = try bench.step(a, after: 2, repeated: true)
-        guard hidden.nextReleaseMS == 2, hidden.active == 0, resumed.active == settled.active
+        let hidden = try bench.step(a, after: hold - 10_000, repeated: true)
+        let resumed = try bench.step(a, after: 2_000, repeated: true)
+        guard hidden.nextReleaseUS == 2_000, hidden.active == 0, resumed.active == settled.active
         else { throw Failure("Video hold did not survive the last text frame") }
         report("videoTransition", video)
 
@@ -197,14 +197,14 @@ import Metal
                       withBytes: $0.baseAddress!, bytesPerRow: width * 4)
         }
         for (label, image) in [("dense", a), ("corners", b)] {
-            _ = try bench.step(image, after: 500)
+            _ = try bench.step(image, after: 500_000)
             _ = try bench.step(image, after: hold, repeated: true)
             let empty = ProbeTiming.shared.value("blocks.empty")
             var samples: [Sample] = []
             for i in 0..<45 {
                 bench.options.offset = bench.options.offset == 0.14 ? 0.16 : 0.14
-                let sample = try bench.step(image, after: 100, repeated: true)
-                guard sample.active == settled.active, sample.patches == settled.active, sample.writeMS > 0
+                let sample = try bench.step(image, after: 100_000, repeated: true)
+                guard sample.active == settled.active, sample.patches == settled.active, sample.writeUS > 0
                 else { throw Failure("Incomplete write benchmark") }
                 if i >= 5 { samples.append(sample) }
             }

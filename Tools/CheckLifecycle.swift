@@ -245,9 +245,13 @@ private func check(_ ok: Bool, _ reason: String, line: Int = #line) throws {
                 session.tryOtherMode()
                 session.trims.red.x = 0.07
                 session.split = true
+                try check(session.stateTitle(Fixture.screen) == "Right half" && session.capturesInSplitView,
+                          "Trial split not reflected by the menu and status icon")
                 try check(job.options.adaptive == 1 && job.options.red.x == 0.07 && job.options.split == 1 &&
                           ProfileStore(f.prefs).current == old, "Draft was saved or missing from the display")
                 session.cancelTrial()
+                try check(session.stateTitle(Fixture.screen) == "On" && !session.capturesInSplitView,
+                          "Reverted trial left stale split indicators")
                 try check(job.options.adaptive == 0 && job.options.red == .zero && !session.split &&
                           session.trialSeconds == 0, "Revert did not restore the original display")
                 session.tryOtherMode()
@@ -262,9 +266,19 @@ private func check(_ ok: Bool, _ reason: String, line: Int = #line) throws {
                 session.restore()
                 let resumed = try await f.started(session)
                 session.tryOtherMode()
+                session.split = true
                 session.keepTrial()
+                try check(session.capturesInSplitView && session.stateTitle(Fixture.screen) == "Right half",
+                          "Kept trial lost its split indicators")
                 try check(ProfileStore(f.prefs).current?.adaptive == true && resumed.options.adaptive == 1 &&
                           session.trialSeconds == 0, "Keep failed to save a trial")
+                session.tryOtherMode()
+                session.split = false
+                try check(!session.capturesInSplitView && session.stateTitle(Fixture.screen) == "On",
+                          "Full-screen trial still shows saved split mode")
+                session.cancelTrial()
+                try check(session.capturesInSplitView && session.stateTitle(Fixture.screen) == "Right half",
+                          "Cancelling the full-screen trial did not restore split mode")
                 session.tryOtherMode()
                 session.toggle()
                 try check(!f.enabled && session.trialSeconds == 0 && ProfileStore(f.prefs).current?.adaptive == true,
@@ -278,8 +292,11 @@ private func check(_ ok: Bool, _ reason: String, line: Int = #line) throws {
                 let job = try await f.started(session)
                 session.tryOtherMode()
                 session.horizontalShift = -0.09
+                session.split = true
                 try check(session.trialSeconds == 15 && job.options.adaptive == 1, "No 15-second trial")
                 try await Task.sleep(nanoseconds: 15_600_000_000)
+                try check(!session.capturesInSplitView && session.stateTitle(Fixture.screen) == "On",
+                          "Expired trial did not restore the menu")
                 try check(session.trialSeconds == 0 && job.options.adaptive == 0 && job.options.horizontal == 0 &&
                           session.running && ProfileStore(f.prefs).current?.horizontal == 0, "Trial did not expire")
             }
@@ -398,6 +415,8 @@ private func check(_ ok: Bool, _ reason: String, line: Int = #line) throws {
 
             try await test("legacy auto-start blocked by an online but ineligible second APT0322") { f in
                 f.prefs.set(true, forKey: "enabled")
+                f.prefs.set(-0.23, forKey: "offset")
+                f.prefs.set(true, forKey: "split")
                 var visible = Fixture.screen
                 visible.legacyConflict = true
                 f.display = visible
@@ -408,6 +427,35 @@ private func check(_ ok: Bool, _ reason: String, line: Int = #line) throws {
                 session.selectDisplay(Fixture.screen.id)
                 try check(session.target == Fixture.screen && !session.isOn && f.prompts.isEmpty && f.jobs.isEmpty,
                           "Legacy ON revived when a conflicting panel disappeared")
+                try check(session.verticalShift == -0.23 && session.split, "Lost calibration after conflict")
+            }
+
+            try await test("old placeholder does not swallow an unclaimed calibration") { f in
+                f.prefs.set(-0.23, forKey: "offset")
+                f.prefs.set(true, forKey: "split")
+                let old = ProfileStore(f.prefs)
+                old.update(.initial(for: Fixture.screen), for: "1556-802-0")
+                let session = f.launch()
+                let saved = ProfileStore(f.prefs)
+                try check(session.verticalShift == -0.23 && session.split && !session.isOn &&
+                          saved.current?.vertical == -0.23 && saved.profile(for: ProfileStore.unclaimed) == nil,
+                          "Old default placeholder blocked migration")
+            }
+
+            for edit in [false, true] {
+                try await test("unchanged legacy target survives conflict, manual edit = \(edit)") { f in
+                    f.prefs.set(-0.23, forKey: "offset")
+                    f.prefs.set(true, forKey: "enabled")
+                    f.others = [Fixture.monitor(23, serial: 5, vendor: 1556, model: 802)]
+                    let session = f.launch()
+                    session.selectDisplay(Fixture.screen.id)
+                    if edit { session.applyCalibration(horizontal: 0.05, vertical: 0.19) }
+                    f.others = []
+                    session.checkDisplay()
+                    let saved = ProfileStore(f.prefs).current
+                    try check(saved?.vertical == (edit ? 0.19 : -0.23) && saved?.enabled == false &&
+                              !session.isOn && f.jobs.isEmpty, "Incorrect migration to remaining display")
+                }
             }
 
             try await test("unknown and duplicate identities are manual and temporary") { f in
@@ -867,6 +915,50 @@ private func check(_ ok: Bool, _ reason: String, line: Int = #line) throws {
 
             // MARK: - Launch, saved settings and permissions
 
+            try await test("a future preset does not erase other displays") { f in
+                let key = "displayProfiles.v1"
+                let original = Data("""
+                {"selected":"1556-802-0","future":7,"profiles":{
+                  "1556-802-0":{"name":"TYPEC","preset":"custom","horizontal":0,"vertical":0.14,
+                                "reverse":false,"split":true,"enabled":false,"other":9},
+                  "4321-222-90":{"name":"OLED","preset":"future","horizontal":0,"vertical":-0.06,
+                                 "reverse":true,"split":false,"enabled":true}}}
+                """.utf8)
+                f.prefs.set(original, forKey: key)
+                f.others = [Fixture.monitor(10, serial: 90)]
+                let session = f.launch()
+                try check(session.verticalShift == 0.14 && session.split, "Valid calibration lost")
+                session.verticalShift = 0.17
+                let saved = ProfileStore(f.prefs)
+                try check(saved.current?.vertical == 0.17 && saved.enabledKeys.isEmpty && f.jobs.isEmpty &&
+                          f.prefs.data(forKey: key + ".backup") == original, "Unsafe recovery")
+                let root = try JSONSerialization.jsonObject(with: f.prefs.data(forKey: key) ?? Data()) as? [String: Any]
+                let records = root?["profiles"] as? [String: [String: Any]]
+                try check(records?["4321-222-90"]?["preset"] as? String == "future" &&
+                          records?["1556-802-0"]?["other"] as? Int == 9 && root?["future"] as? Int == 7,
+                          "Discarded unrecognized settings")
+                session.selectDisplay(10)
+                try check(!session.isOn && session.verticalShift == 0, "Guessed an unknown preset")
+                session.verticalShift = 0.09
+                let edited = ProfileStore(f.prefs)
+                try check(edited.current?.vertical == 0.09 && edited.current?.enabled == false &&
+                          edited.profile(for: "1556-802-0")?.vertical == 0.17 &&
+                          f.prefs.data(forKey: key + ".backup") == original,
+                          "Manual recovery lost another display or replaced the original backup")
+            }
+
+            try await test("broken profile book is backed up before registration") { f in
+                let key = "displayProfiles.v1"
+                let original = Data("unfinished".utf8)
+                f.prefs.set(original, forKey: key)
+                f.prefs.set(true, forKey: "enabled")
+                let session = f.launch()
+                session.verticalShift = 0.11
+                try check(f.prefs.data(forKey: key + ".backup") == original &&
+                          ProfileStore(f.prefs).current?.vertical == 0.11 && f.jobs.isEmpty,
+                          "Malformed book overwrote the backup or revived legacy capture")
+            }
+
             try await test("saved v1 profiles retain calibration and restore an unselected enabled TYPEC") { f in
                 // A literal pre-upgrade book exercises compatibility independently of today's encoder.
                 let stored = """
@@ -1221,6 +1313,31 @@ private func check(_ ok: Bool, _ reason: String, line: Int = #line) throws {
                     session.restore()
                     try check(!f.enabled && !session.isOn && !session.canRetry && f.delays.isEmpty,
                               "Retried an explicit stop, permission denial or unrelated error")
+                }
+            }
+
+            for sleep in [false, true] {
+                try await test("queued permission denial precedes \(sleep ? "sleep" : "port change")") { f in
+                    f.prefs.set(true, forKey: "enabled")
+                    let session = f.launch()
+                    let job = try await f.started(session)
+                    let feed = job.attachFeed(gpu)
+                    let denial = streamError(.userDeclined)
+                    feed.work.sync { feed.stoppedWithError(denial) }
+                    if sleep {
+                        session.suspend(forSleep: true)
+                    } else {
+                        f.display = Fixture.otherPort
+                        session.checkDisplay()
+                    }
+                    session.restore()
+                    await Task.yield()
+                    try check(!f.enabled && !session.isOn && session.permissionMissing &&
+                              f.jobs.count == 1 && f.prompts == [false], "Retried after a queued denial")
+                    session.toggle()
+                    _ = try await f.started(session)
+                    try check(!session.permissionMissing, "Successful manual retry retained denial")
+                    session.toggle()
                 }
             }
 

@@ -31,6 +31,7 @@ import AppKit
     private var trialTimer: Task<Void, Never>?
     private var captures: [CGDirectDisplayID: DisplayCapture] = [:]
     private var selected: DisplayCapture?
+    private var deniedProfiles = Set<String>()
     private var selectionNotice = ""
     private var unsupported = false
     private var suspended = true
@@ -52,8 +53,12 @@ import AppKit
 
     var activeCount: Int { captures.values.filter(\.engaged).count }
     var runningCount: Int { captures.values.filter(\.running).count }
+    private func showsRightHalf(_ item: DisplayCapture) -> Bool {
+        item === selected ? profile.split : item.profile.split
+    }
+
     var capturesInSplitView: Bool {
-        captures.values.contains { $0.running && $0.profile.split }
+        captures.values.contains { $0.running && showsRightHalf($0) }
     }
     var waitingProfiles: [(key: String, name: String)] {
         store.enabledKeys.compactMap { key in
@@ -90,7 +95,7 @@ import AppKit
 
     func stateTitle(_ screen: Target) -> String {
         guard let item = capture(for: screen) else { return "Unavailable" }
-        if item.running { return item.profile.split ? "Right half" : "On" }
+        if item.running { return showsRightHalf(item) ? "Right half" : "On" }
         if item.engaged { return "Starting…" }
         if item.retrying { return "Retrying…" }
         if item.permissionMissing { return "Permission needed" }
@@ -128,7 +133,7 @@ import AppKit
              CGPreflightScreenCaptureAccess() || (interactive && CGRequestScreenCaptureAccess())
          },
          retryWait: @escaping DisplayCapture.RetryWait = { seconds in
-             try await Task.sleep(nanoseconds: seconds * 1_000_000_000)
+             try await Task.sleep(for: .seconds(seconds), clock: .suspending)
          },
          previewSample: @escaping PreviewSample = { gpu, bytes, options in
              try gpu.sample(bytes, Int(TestStrip.size.width * CGFloat(options.pixels)),
@@ -230,12 +235,12 @@ import AppKit
         trialSeconds = 15
         adaptive.toggle()
         trialTimer = Task { [weak self] in
-            let deadline = DispatchTime.now().uptimeNanoseconds + 15_000_000_000
+            let deadline = DispatchTime.now().uptimeMS + 15_000
             for seconds in (0..<15).reversed() {
-                let nextTick = deadline - UInt64(seconds) * 1_000_000_000
-                let now = DispatchTime.now().uptimeNanoseconds
+                let nextTick = deadline - UInt64(seconds) * 1_000
+                let now = DispatchTime.now().uptimeMS
                 if nextTick > now {
-                    do { try await Task.sleep(nanoseconds: nextTick - now) } catch { return }
+                    do { try await Task.sleep(for: .milliseconds(nextTick - now), clock: .suspending) } catch { return }
                 }
                 guard let self, !Task.isCancelled, self.trial != nil else { return }
                 if seconds == 0 { self.cancelTrial() }
@@ -404,7 +409,9 @@ import AppKit
             let old = item.target
             let replacement = list.first { $0.id == old.id }
             let becameAmbiguous = item.key.map(conflicts.contains) ?? false
-            if replacement == old && !becameAmbiguous {
+            let claimLegacy = old.isLegacyPanel && store.hasUnclaimedProfile &&
+                !conflicts.contains(ProfileStore.unclaimed) && item.key != nil
+            if replacement == old && !becameAmbiguous && !claimLegacy {
                 next[old.id] = item
                 continue
             }
@@ -417,6 +424,7 @@ import AppKit
                 removed = replacement == nil
             }
             item.release(displayInterrupted: removed)
+            if let key = item.key, item.permissionMissing { deniedProfiles.insert(key) }
             if item.key == nil, let replacement, old.matchesTemporaryDisplay(replacement) {
                 temporary[old.id] = item.profile
             }
@@ -442,6 +450,7 @@ import AppKit
                                       resume: { [weak self] in self?.start($0, interactive: false) },
                                       recheckDisplays: { [weak self] in self?.checkDisplay() },
                                       statusChanged: { [weak self] in self?.notify() })
+            if let key, deniedProfiles.remove(key) != nil { item.markPermissionMissing() }
             next[screen.id] = item
             added.append(item)
         }

@@ -1,7 +1,21 @@
 // Real-display regression. Run with Tools/check-mission-control.sh.
 // The operator enters and leaves Mission Control once at READY. No input is synthesized.
 import AppKit
+import QuartzCore
 import ScreenCaptureKit
+
+// ScreenCaptureKit displayTime is in host ticks. Keep the conversion
+// separate from callback time so delayed delivery can be measured.
+private let timebase: mach_timebase_info_data_t = {
+    var info = mach_timebase_info_data_t()
+    mach_timebase_info(&info)
+    return info
+}()
+
+private func displayNS(_ value: Any?) -> UInt64 {
+    guard let ticks = value as? UInt64 else { return 0 }
+    return UInt64(Double(ticks) * Double(timebase.numer) / Double(timebase.denom))
+}
 
 private let start = ProcessInfo.processInfo.systemUptime
 private var now: TimeInterval { ProcessInfo.processInfo.systemUptime - start }
@@ -80,16 +94,112 @@ private final class Samples: NSView {
 #endif
 
 #if LIVE_COMPARISON
+// Use presentation timestamps, including on displays where a move spans a
+// fractional number of refreshes. Never issue a burst after a missed callback.
+private struct MoveClock {
+    let rate: Int
+    private var origin: Double?
+    private var slot = 0
+    private(set) var missed = 0
+
+    init(rate: Int) { self.rate = rate }
+
+    mutating func advance(to timestamp: Double, period: Double) -> Bool {
+        guard let origin else { origin = timestamp; return false }
+        // Place each request on the refresh closest to its ideal time.
+        let next = Int((timestamp - origin + period / 2) * Double(rate) + 1e-8)
+        guard next > slot else { return false }
+        missed += next - slot - 1
+        slot = next
+        return true
+    }
+}
+
+@MainActor
+private final class WindowMotion: NSObject {
+    private let card: NSPanel
+    private let origin: NSPoint
+    private var clock: MoveClock
+    private var times: [Double] = []
+    private var pending = false
+    private var offsetsUS: [Int] = []
+    private var began: Double?
+    private let steps = 300
+
+    init(card: NSPanel, rate: Int) {
+        self.card = card
+        origin = card.frame.origin
+        clock = MoveClock(rate: rate)
+        super.init()
+        times.reserveCapacity(steps)
+    }
+
+    @objc private func tick(_ link: CADisplayLink) {
+        guard times.count < steps else { return }
+        if began == nil { began = now }
+        let period = link.targetTimestamp - link.timestamp
+        guard !pending, period > 0, clock.advance(to: link.targetTimestamp, period: period) else { return }
+        guard windowPhase > 0 else { return move() }
+        let callback = now
+        pending = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + period * windowPhase) { [weak self] in
+            guard let self, self.pending else { return }
+            self.pending = false
+            self.offsetsUS.append(Int(((now - callback) * 1e6).rounded()))
+            self.move()
+        }
+    }
+
+    private func move() {
+        let tick = times.count + 1
+        // Five traversals, each with 60 positions regardless of refresh rate.
+        let offset = (60 - abs(tick % 120 - 60)) * 352
+        times.append(now)
+        card.setFrameOrigin(NSPoint(x: origin.x + (CGFloat(offset) / 60).rounded(), y: origin.y))
+    }
+
+    func run() async throws -> (steps: Int, stop: Double) {
+        guard let screen = card.screen else { throw Issue.display }
+        let refresh = max(1, screen.maximumFramesPerSecond)
+        guard clock.rate <= refresh else { throw Issue.timing }
+        let link = screen.displayLink(target: self, selector: #selector(tick(_:)))
+        let hz = Float(refresh)
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: Float(clock.rate), maximum: hz, preferred: hz)
+        link.add(to: .main, forMode: .common)
+        defer { pending = false; link.invalidate() }
+        let timeout = now + Double(steps) / Double(clock.rate) + 2
+        // Only the display link moves the window. The watchdog also handles
+        // unplugging the screen while its display link is suspended.
+        while times.count < steps {
+            guard now < timeout else { throw Issue.timing }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        guard let began, let stop = times.last else { throw Issue.timing }
+        log("moving rate=\(clock.rate) uptime=\(start + began)")
+        log(String(format: "stopped uptime=%.6f duration=%.3f requestedHz=%.2f",
+                   start + stop, stop - began, Double(steps) / (stop - began)))
+        log("displayHz=\(refresh) missedSlots=\(clock.missed) positions=\(times.count)")
+        log("requestedPhase=\(windowPhase)")
+        for (i, offset) in offsetsUS.enumerated() { print("OFFSET_US", i + 1, offset) }
+        for (i, time) in times.enumerated() { print("MOVE", i + 1, start + time) }
+        return (steps, stop)
+    }
+}
+
 // Measure the composited marker independently of the renderer. Only retain
 // callback times and pixel counts from the verified test crop.
 private final class LatencyObserver: NSObject, SCStreamOutput {
     struct Sample {
         let time: Double
+        var displayed: UInt64 = 0
+        var callback: UInt64 { UInt64((start + time) * 1e9) }
         var bright = [0, 0]
+        var rightEdge = -1
         var colored = [0, 0]
     }
     private let lock = NSLock()
     private var samples: [Sample] = []
+    var trackWindow = false
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
         var frame = Sample(time: now)
@@ -103,6 +213,19 @@ private final class LatencyObserver: NSObject, SCStreamOutput {
               CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return }
         defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
         guard let base = CVPixelBufferGetBaseAddress(buffer) else { return }
+        frame.displayed = displayNS(entries.first?[.displayTime])
+        if trackWindow {
+            // The rightmost white bar on the card is above the stationary strip.
+            for y in 32..<192 {
+                let row = (base + y * CVPixelBufferGetBytesPerRow(buffer)).assumingMemoryBound(to: UInt8.self)
+                for x in stride(from: width * 2 - 1, through: 0, by: -1) where row[x*4+1] > 200 {
+                    frame.rightEdge = max(frame.rightEdge, x)
+                    break
+                }
+            }
+            if frame.rightEdge >= 0 { lock.withLock { samples.append(frame) } }
+            return
+        }
         for y in 32..<(height * 2) {
             let row = (base + y * CVPixelBufferGetBytesPerRow(buffer)).assumingMemoryBound(to: UInt8.self)
             for x in 16..<(width * 2 - 16) {
@@ -115,21 +238,43 @@ private final class LatencyObserver: NSObject, SCStreamOutput {
         lock.withLock { samples.append(frame) }
     }
 
+    func verifyWindow(steps: Int, rate: Int) throws {
+        let frames = lock.withLock { samples }
+        guard let first = frames.first, let last = frames.last else { throw Issue.timing }
+        var previous = first.rightEdge
+        var changes = [Double]()
+        for sample in frames where abs(sample.rightEdge - previous) > 3 {
+            changes.append(sample.time)
+            previous = sample.rightEdge
+        }
+        guard let begin = changes.first, let end = changes.last, end > begin else { throw Issue.timing }
+        for sample in frames { print("MARKER", sample.displayed, sample.callback, sample.rightEdge) }
+        let fps = Double(changes.count - 1) / (end - begin)
+        log(String(format: "frames=%d observedMoves=%d expectedMoves=%d observedHz=%.2f",
+                   frames.count, changes.count, steps, fps))
+        guard abs(last.rightEdge - first.rightEdge - width) <= 3,
+              changes.count * 100 >= steps * 95, changes.count <= steps,
+              abs(fps - Double(rate)) <= Double(rate) * 0.06 else { throw Issue.timing }
+    }
+
     func verify(_ moves: [Double], burst: Double, stop: Double) throws {
         let frames = lock.withLock { samples }
         var clear = [Double](), apply = [Double](), total = [Double]()
         let ends = moves.dropFirst() + [burst]
-        for (i, start) in moves.enumerated() {
+        for (i, requested) in moves.enumerated() {
             let side = i % 2, old = 1 - side
             let end = ends[ends.startIndex + i]
-            let interval = frames.filter { $0.time >= start && $0.time < end }
+            let interval = frames.filter { $0.time >= requested && $0.time < end }
             guard let raw = interval.first(where: { $0.bright[side] > 700 }) else { throw Issue.timing }
             let cleared = interval.filter { $0.time >= raw.time && $0.bright[old] < 5 && $0.colored[old] < 5 }
             guard let removed = cleared.first, let ready = cleared.first(where: { $0.colored[side] > 1000 })
             else { throw Issue.noCorrection }
+            // Log only after the stream has stopped. All times are uptime ns.
+            print("EDIT", i, UInt64((start + moves[i]) * 1e9), raw.displayed, raw.callback,
+                  removed.displayed, removed.callback, ready.displayed, ready.callback)
             clear.append(removed.time - raw.time)
             apply.append(ready.time - raw.time)
-            total.append(ready.time - start)
+            total.append(ready.time - requested)
         }
         for (label, values) in [("oldEdges", clear), ("visibleToCorrection", apply), ("requestToCorrection", total)] {
             let sorted = values.sorted(), n = values.count
@@ -455,6 +600,51 @@ private final class Probe {
     }
 
     #if LIVE_COMPARISON
+    private func moveWindow(rate: Int) async throws {
+        show(.left)
+        guard let card else { throw Issue.card }
+        let motion = WindowMotion(card: card, rate: rate)
+        try await wait(until: now + 0.8)
+        let initial = try await readFrame(since: now)
+        guard try initial.valid(.left, phase: 0) else { throw Issue.noCorrection }
+        let observe = ProcessInfo.processInfo.environment["OLEDTRIM_NO_OBSERVER"] != "1"
+        log("motionObserver=\(observe ? "on" : "off")")
+        let sink = LatencyObserver()
+        sink.trackWindow = true
+        let queue = DispatchQueue(label: "OLEDTrim.motion", qos: .userInteractive)
+        var stream: SCStream?
+        if observe {
+            let (filter, config) = try await captureSetup(true)
+            // A second throttle can discard positions visible for only one refresh.
+            config.minimumFrameInterval = .zero
+            let observer = SCStream(filter: filter, configuration: config, delegate: nil)
+            try observer.addStreamOutput(sink, type: .screen, sampleHandlerQueue: queue)
+            try await observer.startCapture()
+            stream = observer
+        }
+        let steps: Int
+        do {
+            try await wait(until: now + 0.3)
+            let result = try await motion.run()
+            steps = result.steps
+            let stop = result.stop
+            try await wait(until: stop + 0.65)
+            let settled = try await readFrame(since: stop)
+            guard try settled.valid(.right, phase: 0) else { throw Issue.residual }
+        } catch {
+            try? await stream?.stopCapture()
+            throw error
+        }
+        try await stream?.stopCapture()
+        queue.sync {}
+        guard try await verifyClosure() else { throw Issue.residual }
+        if observe {
+            try sink.verifyWindow(steps: steps, rate: rate)
+        } else {
+            log("positions unobserved, stationary and closure checks only")
+        }
+    }
+
     private func observe() async throws {
         strip.phase = 3
         try await wait(until: now + 0.8)
@@ -469,11 +659,12 @@ private final class Probe {
         let burst, stop: Double
         do {
             try await wait(until: now + 0.5)
-            for n in 0..<32 {
+            let extended = ProcessInfo.processInfo.environment["OLEDTRIM_EDITS"] == "100"
+            for n in 0..<(extended ? 100 : 32) {
                 _ = try scene()
                 moves.append(now)
                 strip.phase = n.isMultiple(of: 2) ? 0 : 3
-                try await wait(until: now + 0.535)
+                try await wait(until: now + (extended ? 0.210 : 0.535))
             }
             _ = try scene()
             burst = now
@@ -560,6 +751,13 @@ private final class Probe {
     func run(control: Bool) async throws {
         guard let id = try layer(in: visibleWindows()) else { throw Issue.glass }
         glass = id
+        #if LIVE_COMPARISON
+        if let rate = windowRate {
+            log("mode=moving-window rate=\(rate) pid=\(pid) display=\(displayID) glass=\(glass)")
+            background.orderFrontRegardless()
+            return try await moveWindow(rate: rate)
+        }
+        #endif
         let mode = arguments.contains("--observe") ? "observe" : (control ? "control" : "mission")
         log("mode=\(mode) staticStrip=\(staticStrip) pid=\(pid) display=\(displayID) glass visible=true id=\(glass)")
         background.orderFrontRegardless()
@@ -601,6 +799,44 @@ let arguments = Array(CommandLine.arguments.dropFirst())
 var allowed = ["--control", "--static-strip"]
 #if LIVE_COMPARISON
 allowed += ["--comparison", "--observe"]
+let windowRate: Int?
+let windowPhase: Double
+if arguments == ["--check-timing"] {
+    for hz in [30, 50, 59.94, 60, 75, 90, 120, 144, 165, 240, 360] {
+        for rate in [30, 60] where Double(rate) <= hz + 0.1 {
+            var clock = MoveClock(rate: rate)
+            var ticks = [Int]()
+            for i in 0...Int((hz * 5).rounded()) {
+                if clock.advance(to: 100 + Double(i) / hz, period: 1 / hz) { ticks.append(i) }
+            }
+            let period = hz / Double(rate)
+            guard ticks.count == rate * 5, clock.missed == 0,
+                  zip(ticks, ticks.dropFirst()).allSatisfy({ (a,b) in
+                      (Int(floor(period))...Int(ceil(period))).contains(b - a)
+                  }) else { log("FAIL timing \(hz) Hz at \(rate) moves/s"); exit(1) }
+        }
+    }
+    var delayed = MoveClock(rate: 60)
+    guard !delayed.advance(to: 0, period: 1.0 / 60), delayed.advance(to: 0.05, period: 1.0 / 60),
+          !delayed.advance(to: 0.05, period: 1.0 / 60), delayed.missed == 2 else { exit(1) }
+    log("PASS display timing and missed callbacks")
+    exit(0)
+}
+if arguments.contains("--moving-window") {
+    let options = arguments.filter { $0 != "--comparison" }
+    guard options.count == 2 || (options.count == 4 && options[2] == "--phase"),
+          options.first == "--moving-window", let rate = Int(options[1]), [30, 60].contains(rate),
+          let phase = Double(options.count == 4 ? options[3] : "0"), (0..<1).contains(phase) else {
+        log("Usage: check-mission-control.sh [--comparison] --moving-window 30|60 [--phase 0..<1]")
+        exit(2)
+    }
+    windowRate = rate
+    windowPhase = phase
+    allowed += options
+} else {
+    windowRate = nil
+    windowPhase = 0
+}
 if arguments == ["--samples"] || arguments == ["--moving-samples"] {
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
@@ -625,7 +861,7 @@ let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 Task { @MainActor in
     do {
-        let probe = try Probe(staticStrip: arguments.contains("--static-strip"))
+        let probe = try Probe(staticStrip: arguments.contains("--static-strip") || arguments.contains("--moving-window"))
         defer { probe.cleanup() }
         try await probe.run(control: arguments.contains("--control"))
         log("PASS")

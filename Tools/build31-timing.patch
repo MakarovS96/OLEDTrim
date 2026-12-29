@@ -1,0 +1,145 @@
+--- a/Sources/DamageMap.swift
++++ b/Sources/DamageMap.swift
+@@ -91,4 +91,6 @@
+     }
+
++    private(set) var scanReason = "initial"
++    private(set) var markedBlocks = 0
+     private(set) var scanLimit = 0
+     var sparse: Bool { scanLimit > 0 }
+@@ -100,4 +102,6 @@
+         func fullScan(_ reason: String) {
+             #if LIVE_COMPARISON
++            scanReason = "full." + reason
++            markedBlocks = count
+             ProbeTiming.shared.count("scan.full." + reason)
+             #endif
+@@ -123,10 +127,20 @@
+         if upperBound * 2 < count { scanLimit = upperBound }
+         #if LIVE_COMPARISON
+-        if sparse {
+-            ProbeTiming.shared.count("scan.sparse")
+-        } else {
+-            let full = !UnsafeRawBufferPointer(start: bytes, count: count).contains(0)
+-            ProbeTiming.shared.count(full ? "scan.full.allDirty" : "scan.dense")
++        // Measurement only. Keep build 31's original dispatch limit.
++        markedBlocks = upperBound
++        if rects.count > 1 {
++            var i = 0
++            markedBlocks = 0
++            while i + 8 <= count {
++                markedBlocks += bytes.load(fromByteOffset: i, as: UInt64.self).nonzeroBitCount
++                i += 8
++            }
++            while i < count {
++                markedBlocks += Int(bytes.load(fromByteOffset: i, as: UInt8.self))
++                i += 1
++            }
+         }
++        scanReason = sparse ? "sparse" : (markedBlocks == count ? "full.allDirty" : "dense")
++        ProbeTiming.shared.count("scan." + scanReason)
+         #endif
+     }
+--- a/Sources/Feed.swift
++++ b/Sources/Feed.swift
+@@ -55,5 +55,11 @@
+     #if LIVE_COMPARISON
+     private var pendingArrival: UInt64?
++    private var frameDisplay: UInt64 = 0
++    private var pendingDisplay: UInt64 = 0
+     private var scanArrival: UInt64?
++    private var timing = ProbeTiming.Submission()
++    private var passID = 0
++    private var scanTrigger = ""
++    private var scanMode = ""
+     #endif
+     private var redrawPending = false
+@@ -251,4 +257,7 @@
+                 let changes = status == .complete && options.hasCorrection
+                     ? DamageMap.rectangles(entries.first?[.dirtyRects]) : nil
++                #if LIVE_COMPARISON
++                frameDisplay = ProbeTiming.frameTime(entries.first?[.displayTime])
++                #endif
+                 return receive(frame, dirtyRects: changes)
+             }
+@@ -288,4 +297,5 @@
+         #if LIVE_COMPARISON
+         pendingArrival = arrival
++        pendingDisplay = frameDisplay
+         if latest.isFresh { ProbeTiming.shared.count("captures.replaced") }
+         #endif
+@@ -376,4 +386,11 @@
+         redrawPending = false
+         nextVideoScan = nil
++        #if LIVE_COMPARISON
++        timing = ProbeTiming.Submission()
++        timing.arrival = pendingArrival
++        timing.display = pendingArrival == nil ? 0 : pendingDisplay
++        timing.deadline = nextSettle?.uptimeNanoseconds
++        timing.wake = timing.deadline
++        #endif
+         nextSettle = nil
+         let now = DispatchTime.now()
+@@ -397,4 +414,8 @@
+                                     nowMS: now.uptimeNanoseconds / 1_000_000)
+             #if LIVE_COMPARISON
++            passID = ProbeTiming.shared.beginPass()
++            scanTrigger = latest.isFresh ? "capture" : "settle"
++            scanMode = latest.isFresh ? grid.damage.scanReason : "timers"
++            timing.scanned = latest.isFresh ? grid.damage.markedBlocks : 0
+             ProbeTiming.shared.record("prepareScan", since: now.uptimeNanoseconds)
+             #endif
+@@ -409,4 +430,8 @@
+                 feed.drawChanges(input, canConfirm: canConfirm, scanStart: now)
+             }
++            #if LIVE_COMPARISON
++            timing.submitted = DispatchTime.now().uptimeNanoseconds
++            ProbeTiming.shared.count("submitted.scan")
++            #endif
+             submit(cmd)
+         } catch {
+@@ -425,5 +450,7 @@
+                 if let error { return self.failFrame(error) }
+                 #if LIVE_COMPARISON
+-                ProbeTiming.shared.gpu(phase, result)
++                if phase == "gpuScan" { self.timing.ink = self.tiles?.inkBlockCount ?? 0 }
++                ProbeTiming.shared.gpu(phase, result, pass: self.passID,
++                                       trigger: self.scanTrigger, mode: self.scanMode, timing: self.timing)
+                 #endif
+                 resume(self)
+@@ -479,4 +506,8 @@
+                 feed.publish(ready, canConfirm: canConfirm)
+             }
++            #if LIVE_COMPARISON
++            timing.submitted = DispatchTime.now().uptimeNanoseconds
++            ProbeTiming.shared.count("submitted.write")
++            #endif
+             command.commit()
+             // The completion above runs on this same serial queue. It cannot
+@@ -493,4 +524,5 @@
+         #if LIVE_COMPARISON
+         let arrival = scanArrival
++        let event = passID
+         if patches.isEmpty, let arrival { ProbeTiming.shared.record("scan", since: arrival) }
+         let queued = DispatchTime.now().uptimeNanoseconds
+@@ -502,8 +534,10 @@
+             guard let self, self.canDraw else { return }
+             #if LIVE_COMPARISON
++            let began = DispatchTime.now().uptimeNanoseconds
+             ProbeTiming.shared.record("mainQueue", since: queued)
+             #endif
+             self.canvas.apply(patches, pool: pool)
+             #if LIVE_COMPARISON
++            ProbeTiming.shared.presented(event, queued: queued, began: began)
+             if !patches.isEmpty, let arrival { ProbeTiming.shared.record("apply", since: arrival) }
+             #endif
+--- a/Sources/Tiles.swift
++++ b/Sources/Tiles.swift
+@@ -274,4 +274,7 @@
+
+     var nextReleaseMS: Int? { motionSummary.releaseMS }
++    var inkBlockCount: Int {
++        Int(dispatchCounts.contents().load(fromByteOffset: Self.inkOffset, as: UInt32.self))
++    }
+
+     // Called between completed draws. A static caption outside the video

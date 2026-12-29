@@ -10,6 +10,14 @@ trap 'rm -rf -- "$tmp"' EXIT
 draw() {
     local root=$1 app="$tmp/$2.app" output="$tmp/$2"
     local inputs=("$root/Sources/Renderer.swift" "$root/Sources/Preview.swift" "$here/CheckPixels.swift")
+    if grep -q 'var holdUS:' "$root/Sources/Renderer.swift"; then
+        inputs+=(-D MICROSECOND_TIMERS)
+    fi
+    # Keep the reference on its normal path. The candidate can exercise a
+    # comparison-only kernel without changing the shipping binary.
+    if [[ "$2" == candidate && -n "${OLEDTRIM_TIMER_EXPERIMENT:-}" ]]; then
+        inputs+=(-D LIVE_COMPARISON "$root/Tests/ProbeTiming.swift" "$root/Tests/TimerExperiment.swift")
+    fi
     local mode=--render
     if [[ -f "$root/Sources/Tiles.swift" ]]; then
         inputs+=(-D TILED "$root/Sources/Tiles.swift")
@@ -22,7 +30,7 @@ draw() {
         if [[ "$2" == candidate ]] && grep -q 'var adaptive:' "$root/Sources/Renderer.swift"; then
             inputs+=(-D ADAPTIVE)
             checkAdaptive=true
-            if grep -q 'isolatedTextMS' "$root/Sources/Renderer.swift"; then
+            if grep -Eq 'isolatedText(MS|US)' "$root/Sources/Renderer.swift"; then
                 inputs+=(-D ISOLATED_TEXT)
             fi
         fi

@@ -25,7 +25,8 @@ final class DamageMap {
     private static let fullScanIntervalMS: UInt64 = 1_000
     let buffer: MTLBuffer
     private let width, height, columns, count: Int
-    private var lastFullMS: UInt64?
+    private var lastFullUS: UInt64?
+    private var cachedVerification: (rects: [CGRect], map: [UInt8], marked: Int)?
 
     init(_ device: MTLDevice, width: Int, height: Int, groups: MTLSize) throws {
         self.width = width
@@ -60,13 +61,18 @@ final class DamageMap {
     static func merging(_ previous: [CGRect]?, _ next: [CGRect]?) -> [CGRect]? {
         guard let previous, !previous.isEmpty, let next, !next.isEmpty,
               previous.count + next.count <= maxRectangles else { return nil }
+        // Players often invalidate exactly the same viewport on each frame.
+        if previous.count == 1, next.count == 1,
+           previous[0].origin == next[0].origin, previous[0].size == next[0].size {
+            return previous
+        }
         return previous + next
     }
 
     // A skipped capture must never postpone the periodic full refresh.
-    func needsFullScan(at nowMS: UInt64) -> Bool {
-        guard let last = lastFullMS, nowMS >= last else { return true }
-        return nowMS - last >= Self.fullScanIntervalMS
+    func needsFullScan(at nowUS: UInt64) -> Bool {
+        guard let last = lastFullUS, nowUS >= last else { return true }
+        return nowUS - last >= Self.fullScanIntervalMS * 1_000
     }
 
     // Keep CPU comparisons small even when the capture reports overlapping
@@ -90,44 +96,77 @@ final class DamageMap {
         rect.maxX > rect.minX && rect.maxY > rect.minY
     }
 
-    private(set) var scanLimit = 0
-    var sparse: Bool { scanLimit > 0 }
+    #if LIVE_COMPARISON
+    private(set) var scanReason = "initial"
+    #endif
+    private(set) var partial = false
+    private(set) var markedBlocks = 0
+    var sparse: Bool { markedBlocks > 0 && markedBlocks * 2 < count }
+
+    // The map holds one byte (0 or 1) per block. Count the union, not the
+    // sum of the rectangle areas. Overlaps are common after coalescing.
+    private func population(_ bytes: UnsafeRawPointer) -> Int {
+        var total = 0
+        var i = 0
+        while i + 8 <= count {
+            total += bytes.load(fromByteOffset: i, as: UInt64.self).nonzeroBitCount
+            i += 8
+        }
+        while i < count {
+            total += Int(bytes.load(fromByteOffset: i, as: UInt8.self))
+            i += 1
+        }
+        return total
+    }
 
     // Serial access only, after the previous GPU job has finished.
-    func update(_ rects: [CGRect]?, nowMS: UInt64) {
-        scanLimit = 0
+    func update(_ rects: [CGRect]?, nowUS: UInt64, verifying: Bool = false) {
+        markedBlocks = count
+        partial = false
         let bytes = buffer.contents()
         func fullScan(_ reason: String) {
             #if LIVE_COMPARISON
-            ProbeTiming.shared.count("scan.full." + reason)
+            scanReason = "full." + reason
+            ProbeTiming.shared.count("scan." + scanReason)
             #endif
             memset(bytes, 1, count)
-            lastFullMS = nowMS
+            lastFullUS = nowUS
         }
-        if needsFullScan(at: nowMS) {
-            return fullScan(lastFullMS.map { nowMS >= $0 } == true ? "periodic" : "initial")
+        if needsFullScan(at: nowUS) {
+            return fullScan(lastFullUS.map { nowUS >= $0 } == true ? "periodic" : "initial")
         }
-        guard let rects, !rects.isEmpty, rects.count <= Self.maxRectangles else { return fullScan("noUsableHints") }
-        memset(bytes, 0, count)
-        var upperBound = 0
-        for rect in rects {
-            guard isValid(rect) else { return fullScan("invalidBounds") }
-            let blocks = BlockRegion(rect)
-            upperBound += blocks.columns.count * blocks.rows.count
-            for row in blocks.rows {
-                let offset = row * columns + blocks.columns.lowerBound
-                memset(bytes + offset, 1, blocks.columns.count)
+        // External hints are bounded in rectangles() and merging(). The
+        // renderer can supply more than 256 trusted runs of visible blocks.
+        guard let rects, !rects.isEmpty, verifying || rects.count <= Self.maxRectangles
+        else { return fullScan("noUsableHints") }
+        if verifying, let cached = cachedVerification, cached.rects == rects {
+            cached.map.withUnsafeBytes { bytes.copyMemory(from: $0.baseAddress!, byteCount: count) }
+            markedBlocks = cached.marked
+        } else {
+            memset(bytes, 0, count)
+            var largest = 0
+            for rect in rects {
+                guard isValid(rect) else { return fullScan("invalidBounds") }
+                let blocks = BlockRegion(rect)
+                largest = max(largest, blocks.columns.count * blocks.rows.count)
+                for row in blocks.rows {
+                    let offset = row * columns + blocks.columns.lowerBound
+                    memset(bytes + offset, 1, blocks.columns.count)
+                }
+            }
+            // Single rectangles and reports containing a full-screen rectangle
+            // already have an exact count. Avoid a second walk in both cases.
+            markedBlocks = rects.count == 1 || largest == count ? largest : population(bytes)
+            if verifying {
+                let map = UnsafeBufferPointer(start: bytes.assumingMemoryBound(to: UInt8.self), count: count)
+                cachedVerification = (rects, Array(map), markedBlocks)
             }
         }
-        // Overlaps only overestimate the work. Dense frames skip compaction.
-        if upperBound * 2 < count { scanLimit = upperBound }
+        partial = markedBlocks < count
+        if !partial { lastFullUS = nowUS }
         #if LIVE_COMPARISON
-        if sparse {
-            ProbeTiming.shared.count("scan.sparse")
-        } else {
-            let full = !UnsafeRawBufferPointer(start: bytes, count: count).contains(0)
-            ProbeTiming.shared.count(full ? "scan.full.allDirty" : "scan.dense")
-        }
+        scanReason = sparse ? "sparse" : (partial ? "dense" : "full.allDirty")
+        ProbeTiming.shared.count("scan." + scanReason)
         #endif
     }
 }

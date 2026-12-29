@@ -36,6 +36,11 @@ struct Target: Equatable, Identifiable {
         return "\(vendor)-\(model)-\(serial == .max ? 0 : serial)"
     }
 
+    static func refreshRate(modeHz: Double, maximum: Int) -> Int {
+        // Variable-refresh modes may report zero. Keep the fallback per screen.
+        modeHz.isFinite && modeHz >= 1 ? Int(modeHz.rounded()) : max(1, maximum)
+    }
+
     static func eligible(builtin: Bool, mirrored: Bool, active: Bool, rotation: Double) -> Bool {
         active && !builtin && !mirrored && rotation == 0
     }
@@ -73,7 +78,8 @@ struct Target: Equatable, Identifiable {
                            active: CGDisplayIsActive(id) != 0, rotation: CGDisplayRotation(id)),
                   let mode = CGDisplayCopyDisplayMode(id) else { return nil }
             var t = Target(id: id, frame: screen.frame, scale: screen.backingScaleFactor,
-                           refresh: max(1, screen.maximumFramesPerSecond), name: screen.localizedName,
+                           refresh: refreshRate(modeHz: mode.refreshRate, maximum: screen.maximumFramesPerSecond),
+                           name: screen.localizedName,
                            vendor: CGDisplayVendorNumber(id), model: CGDisplayModelNumber(id),
                            serial: CGDisplaySerialNumber(id))
             guard t.width > 0, t.height > 0, mode.pixelWidth == t.width, mode.pixelHeight == t.height else { return nil }
@@ -143,7 +149,8 @@ struct DisplayProfile: Codable, Equatable {
 // Persist selection and settings together. Unknown or duplicate identities
 // stay in memory only, and never inherit a previous screen's enabled state.
 final class ProfileStore {
-    private struct Book: Codable {
+    private typealias Object = [String: Any]
+    private struct Book {
         var selected: String?
         var legacyOwner: String?
         var requireSelection = false
@@ -152,7 +159,11 @@ final class ProfileStore {
     static let unclaimed = "unclaimed-apt0322"
     private static let storageKey = "displayProfiles.v1"
     private let defaults: UserDefaults
-    private var book: Book
+    private var book = Book()
+    // Keep fields from newer versions and unreadable records through unrelated edits.
+    private var document = Object()
+    private var records = Object()
+    var hasUnclaimedProfile: Bool { book.legacyOwner == nil && book.profiles[Self.unclaimed] != nil }
     var selected: String? { book.selected }
     var requireSelection: Bool { book.requireSelection }
     var current: DisplayProfile? { selected.flatMap { book.profiles[$0] } }
@@ -162,16 +173,40 @@ final class ProfileStore {
 
     init(_ defaults: UserDefaults) {
         self.defaults = defaults
-        if let data = defaults.data(forKey: Self.storageKey) {
-            book = (try? JSONDecoder().decode(Book.self, from: data)) ?? Book()
+        if let original = defaults.object(forKey: Self.storageKey) {
+            if let data = original as? Data, load(data), records.count == book.profiles.count { return }
+            // Preserve the original before registration can save a recovered book.
+            let backup = Self.storageKey + ".backup"
+            if defaults.object(forKey: backup) == nil { defaults.set(original, forKey: backup) }
             return
         }
-        book = Book()
         if let legacy = Self.legacyProfile(from: defaults) {
             book.profiles[Self.unclaimed] = legacy
             book.selected = Self.unclaimed
         }
-        save()
+        save(changed: Self.unclaimed)
+    }
+
+    private func load(_ data: Data) -> Bool {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? Object,
+              let records = root["profiles"] as? Object else { return false }
+        document = root
+        self.records = records
+        book.selected = root["selected"] as? String
+        book.legacyOwner = root["legacyOwner"] as? String
+        book.requireSelection = root["requireSelection"] as? Bool ?? false
+        let decoder = JSONDecoder()
+        for (key, value) in records {
+            guard let record = value as? Object,
+                  let bytes = try? JSONSerialization.data(withJSONObject: record),
+                  let profile = try? decoder.decode(DisplayProfile.self, from: bytes),
+                  DisplayProfile.shiftRange.contains(profile.vertical),
+                  DisplayProfile.shiftRange.contains(profile.horizontal) else {
+                continue
+            }
+            book.profiles[key] = profile
+        }
+        return true
     }
 
     private static func legacyProfile(from defaults: UserDefaults) -> DisplayProfile? {
@@ -193,13 +228,27 @@ final class ProfileStore {
     // Migrate the original single-display preferences even if the user is
     // editing another monitor when the original panel reconnects.
     func register(_ display: Target, key: String, migrateLegacy: Bool) -> DisplayProfile {
-        if display.isLegacyPanel && book.legacyOwner == nil && migrateLegacy {
-            book.legacyOwner = key
-            if let prior = book.profiles.removeValue(forKey: Self.unclaimed), book.profiles[key] == nil {
-                book.profiles[key] = prior
+        // Never replace unsupported records just because a display connected.
+        guard records[key] == nil || book.profiles[key] != nil else { return .initial(for: display) }
+        if display.isLegacyPanel && book.legacyOwner == nil {
+            if !migrateLegacy, hasUnclaimedProfile, book.profiles[key] == nil {
+                // Until the owner is unique, persist only deliberate edits.
+                return .initial(for: display)
             }
-            if selected == Self.unclaimed { book.selected = key }
-            save()
+            if migrateLegacy {
+                book.legacyOwner = key
+                // Older versions registered empty placeholders during a conflict.
+                // Prefer a real per-display calibration over the legacy settings.
+                let existing = book.profiles[key]
+                if let prior = book.profiles[Self.unclaimed],
+                   existing == nil || existing == .initial(for: display) {
+                    book.profiles[key] = prior
+                    book.profiles.removeValue(forKey: Self.unclaimed)
+                    records[key] = records.removeValue(forKey: Self.unclaimed)
+                }
+                if selected == Self.unclaimed { book.selected = key }
+                save()
+            }
         }
         var profile = book.profiles[key] ?? .initial(for: display)
         profile.name = display.name
@@ -221,7 +270,7 @@ final class ProfileStore {
 
     func update(_ profile: DisplayProfile, for key: String) {
         book.profiles[key] = profile
-        save()
+        save(changed: key)
         if usesLegacyDefaults(key) {
             defaults.set(profile.enabled, forKey: "enabled")
             defaults.set(profile.vertical, forKey: "offset")
@@ -230,8 +279,23 @@ final class ProfileStore {
         }
     }
 
-    private func save() {
-        if let data = try? JSONEncoder().encode(book) { defaults.set(data, forKey: Self.storageKey) }
+    private func save(changed key: String? = nil) {
+        if let key, let profile = book.profiles[key] {
+            guard let bytes = try? JSONEncoder().encode(profile),
+                  let fields = try? JSONSerialization.jsonObject(with: bytes) as? Object else { return }
+            var record = records[key] as? Object ?? [:]
+            // Optional keys omitted by the encoder may have been explicitly reset.
+            record["adaptive"] = nil
+            record["trims"] = nil
+            record.merge(fields) { _, new in new }
+            records[key] = record
+        }
+        document["selected"] = book.selected
+        document["legacyOwner"] = book.legacyOwner
+        document["requireSelection"] = book.requireSelection
+        document["profiles"] = records
+        guard let data = try? JSONSerialization.data(withJSONObject: document) else { return }
+        defaults.set(data, forKey: Self.storageKey)
     }
 
     func disableAfterStartupFailure() {

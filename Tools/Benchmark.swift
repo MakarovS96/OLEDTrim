@@ -47,20 +47,25 @@ import Metal
             let motion = try MotionMask(gpu.device, width: width, height: height)
             var times: [Double] = []
             for i in 0..<(warmup + samples) {
-                let ms = try autoreleasepool {
+                let us = try autoreleasepool {
                     let even = i.isMultiple(of: 2)
                     let previous: MTLTexture? = i == 0 ? nil : (even ? b : a)
+                    #if MICROSECOND_TIMERS
+                    let command = try gpu.draw(even ? a : b, to: output, options,
+                                               motion: motion, previous: previous, nowUS: UInt64(i * 1_000_000 / 120))
+                    #else
                     let command = try gpu.draw(even ? a : b, to: output, options,
                                                motion: motion, previous: previous, nowMS: UInt64(i * 1000 / 120))
+                    #endif
                     command.commit()
                     command.waitUntilCompleted()
                     if let error = command.error { throw error }
-                    return (command.gpuEndTime - command.gpuStartTime) * 1000
+                    return (command.gpuEndTime - command.gpuStartTime) * 1_000_000
                 }
-                guard ms > 0 else { throw Failure("Invalid GPU timing") }
-                if i >= warmup { times.append(ms) }
+                guard us > 0 else { throw Failure("Invalid GPU timing") }
+                if i >= warmup { times.append(us) }
             }
-            print("motion area \(percent)% median GPU ms", times.sorted()[samples/2])
+            print("motion area \(percent)% median GPU µs", times.sorted()[samples/2])
         }
     }
 
